@@ -4,6 +4,13 @@
 
 -- The generator interpreter at `SPMF`, soundness and completeness, and the `Ev` generator proved
 -- complete through it
+-- Soundness and completeness proofs for derived producers (Computing Correctly with Inductive Relations)
+import Specimen.Correctness
+-- …the checker `derive_checker` really emits, proved sound through the generic two-counter theory,
+-- the scope-aware `worker%`, and the bounds `walk` proves of a derived generator
+import SpecimenTest.Correctness.DerivedCheckerSoundness
+import SpecimenTest.Correctness.WorkerScopeTest
+import SpecimenTest.Correctness.WalkBoundsTest
 import Specimen.Correctness.GenInterpSPMF
 import Specimen.Correctness.LeafSPMF
 import Specimen.Correctness.EvGenSPMF
