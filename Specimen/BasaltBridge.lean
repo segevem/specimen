@@ -115,6 +115,23 @@ def Specimen.boundedCheck : Except GenError Bool → Except GenError Bool
 class Specimen.CheckerSearch (α : Type) (P : α → Prop) where
   search : (size leafSize : Nat) → (α → Except GenError Bool) → Except GenError Bool
 
+/-- `P`'s enumeration is **exhaustive**: it lists every witness at every size, not merely at large
+enough ones, so a search that finds none has refuted `P`. True of a finite search space — an
+equality's one solution, an enumeration over a list already given — and false of an enumeration over
+an infinite type, whose search only ever covers what its budget reaches.
+
+A marker: the law it stands for is `Specimen.Correctness.EnumExhaustive`, which cannot be stated here
+(it is about the `SPMF` reading). Declaring the marker without the law makes a checker report `false`
+where no law proves the refutation, which `#specimen_audit` reports as a missing law. -/
+class Specimen.SearchExhaustive (α : Type) (P : α → Prop) : Prop
+
+/-- An exhaustive enumeration keeps its `no`: finding no witness is a refutation. -/
+instance (priority := high) {α : Type} {P : α → Prop} [EnumFor α P] [Specimen.SearchExhaustive α P] :
+    Specimen.CheckerSearch α P where
+  search size leafSize k :=
+    ((EnumFor.enum (P := P) (G := Specimen.Search) size leafSize).run
+      (Specimen.Verdict.ofCheck ∘ k)).toCheck
+
 instance {α : Type} {P : α → Prop} [EnumFor α P] : Specimen.CheckerSearch α P where
   search size leafSize k :=
     ((EnumFor.enum (P := P) (G := Specimen.Search) size leafSize).run
@@ -124,6 +141,9 @@ instance (priority := low) {α : Type} {P : α → Prop} [EnumSizedSuchThat α P
     Specimen.CheckerSearch α P where
   search size leafSize k :=
     Specimen.boundedCheck (EnumeratorCombinators.enumeratingOpt (EnumSizedSuchThat.enumSizedST P size) k leafSize)
+
+instance {α : Type} {val : α} : Specimen.SearchExhaustive α (fun x => x = val) := ⟨⟩
+instance {α : Type} {val : α} : Specimen.SearchExhaustive α (fun x => val = x) := ⟨⟩
 
 /-- Whether some value of `α` up to the leaf size satisfies the continuation. -/
 class Specimen.CheckerSearchAll (α : Type) where

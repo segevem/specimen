@@ -33,4 +33,14 @@ def verdict (r : Except Plausible.GenError Bool) : String :=
 -- No root exists, but a bounded search over `Nat` cannot show it.
 #guard verdict (DecOpt.decOpt (IsSquare 1763) 50) == "inconclusive"
 
+/-- A premise whose witness is pinned by an equality: its enumeration is exhaustive
+(`Specimen.SearchExhaustive`), so a search of it that finds nothing has refuted the premise. -/
+inductive EqOf : Nat → Nat → Prop where
+  | mk : ∀ m n, n = m + 1 → n + n = m → EqOf m n
+
+derive_mutual checker (fun m n => EqOf m n)
+
+-- No `n` satisfies both premises, and the exhaustive search says so rather than giving up.
+#guard verdict (DecOpt.decOpt (EqOf 3 4) 5) == "false"
+
 end CheckerRefuteTest
