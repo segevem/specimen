@@ -98,6 +98,19 @@ def Specimen.Verdict.toCheck : Specimen.Verdict → Except GenError Bool
   | .no => .ok false
   | .unknown | .undef => .error Gen.outOfFuelError
 
+/-- A search's answer as a checker reports it, when the search covers only what its budget reaches:
+finding no witness is inconclusive, since one beyond the budget may exist. So a checker's `false`
+comes only from a premise it refutes, never from a search coming up empty. -/
+def Specimen.Verdict.toCheckBounded : Specimen.Verdict → Except GenError Bool
+  | .yes => .ok true
+  | .no | .unknown | .undef => .error Gen.outOfFuelError
+
+/-- A lazy-list search's answer, read the same way: its `false` is only that none was listed. -/
+def Specimen.boundedCheck : Except GenError Bool → Except GenError Bool
+  | .ok true => .ok true
+  | .ok false => .error Gen.outOfFuelError
+  | .error e => .error e
+
 /-- Whether some value satisfying `P`, enumerated with these budgets, satisfies the continuation. -/
 class Specimen.CheckerSearch (α : Type) (P : α → Prop) where
   search : (size leafSize : Nat) → (α → Except GenError Bool) → Except GenError Bool
@@ -105,12 +118,12 @@ class Specimen.CheckerSearch (α : Type) (P : α → Prop) where
 instance {α : Type} {P : α → Prop} [EnumFor α P] : Specimen.CheckerSearch α P where
   search size leafSize k :=
     ((EnumFor.enum (P := P) (G := Specimen.Search) size leafSize).run
-      (Specimen.Verdict.ofCheck ∘ k)).toCheck
+      (Specimen.Verdict.ofCheck ∘ k)).toCheckBounded
 
 instance (priority := low) {α : Type} {P : α → Prop} [EnumSizedSuchThat α P] :
     Specimen.CheckerSearch α P where
   search size leafSize k :=
-    EnumeratorCombinators.enumeratingOpt (EnumSizedSuchThat.enumSizedST P size) k leafSize
+    Specimen.boundedCheck (EnumeratorCombinators.enumeratingOpt (EnumSizedSuchThat.enumSizedST P size) k leafSize)
 
 /-- Whether some value of `α` up to the leaf size satisfies the continuation. -/
 class Specimen.CheckerSearchAll (α : Type) where
@@ -119,16 +132,16 @@ class Specimen.CheckerSearchAll (α : Type) where
 instance [Basalt.ArbitrarySized α] : Specimen.CheckerSearchAll α where
   search leafSize k :=
     ((Basalt.ArbitrarySized.arbitrarySized (G := Specimen.Search) leafSize).run
-      (Specimen.Verdict.ofCheck ∘ k)).toCheck
+      (Specimen.Verdict.ofCheck ∘ k)).toCheckBounded
 
 instance (priority := low) [Enum α] : Specimen.CheckerSearchAll α where
-  search leafSize k := EnumeratorCombinators.enumerating Enum.enum k leafSize
+  search leafSize k := Specimen.boundedCheck (EnumeratorCombinators.enumerating Enum.enum k leafSize)
 
 /-- An enumerator of a checker's own `derive_mutual` block, which the checker reaches directly
 rather than through `CheckerSearch`: the worker at `Search`, with its own budgets. -/
 def Specimen.searchWorker (s : Specimen.Search α) (k : α → Except GenError Bool) :
     Except GenError Bool :=
-  (s.run (Specimen.Verdict.ofCheck ∘ k)).toCheck
+  (s.run (Specimen.Verdict.ofCheck ∘ k)).toCheckBounded
 
 /-- A Basalt-derived enumerator runs as an `EnumSizedSuchThat`, read at `ExceptT Exhaustion Finite`:
 everything up to the size, by its law exactly what the enumerator can succeed with. A derived
