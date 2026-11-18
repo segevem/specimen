@@ -1873,12 +1873,7 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
   let _ := argTypes
   let _ := indInfo
   -- (`force`: derive a schedule even so, for a total worker the instance does not give)
-  -- (deriving for total workers: only a total instance makes one unnecessary)
-  let instanceExists ← if force then pure false
-    else if ← Scoring.totalScheduleMode.get then
-      if key.deriveSort == .Checker || key.deriveSort == .Enumerator then hasTotalInstance key
-      else instanceExistsFor key
-    else instanceExistsFor key
+  let instanceExists ← if force then pure false else instanceExistsFor key
   if instanceExists then
     let trivialSched : InductiveSchedule := { key, argNames := [], recFnName := `_, baseSchedules := [], recSchedules := [], score := default, alreadyExists := true }
     memo.modify (·.insert key (.done trivialSched))
@@ -2502,32 +2497,6 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
       let siblings := members.toList.map fun (k, gn, _) => (k.inductiveName, k.outputIndices, gn, k.deriveSort)
       Specimen.DeriveTotal.deriveTotals members siblings
 
-/-- Total workers for `key` from schedules derived for totality (`totalScheduleMode`): its closure
-    derived afresh, each constructor's premises in declaration order and only total instances taken as
-    given, its components then given total workers in dependency order. For a mode whose own schedules
-    search where nothing total can (a checker that generates a value only to check it, say). -/
-def totalRederive (key : SpecKey) (seen : IO.Ref (Std.HashSet SpecKey)) : CommandElabM Unit := do
-  let memo ← IO.mkRef ({} : Std.HashMap SpecKey MemoEntry)
-  Scoring.totalScheduleMode.set true
-  try
-    let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
-  finally
-    Scoring.totalScheduleMode.set false
-  let memoV ← memo.get
-  let used := (collectUsedDeps key memoV).toList.filter fun k => match memoV[k]? with
-    | some (MemoEntry.done s) => !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
-    | _ => false
-  for c in computeSpecSCC used memoV do
-    let ns ← getCurrNamespace
-    let mod ← getMainModule
-    let members := c.toArray.filterMap fun k => match memoV[k]? with
-      | some (MemoEntry.done s) => some (k, specimenWorkerName k.inductiveName k.outputIndices k.deriveSort ns mod, s)
-      | _ => none
-    if members.isEmpty then continue
-    for (k, _, _) in members do seen.modify (·.insert k)
-    let siblings := members.toList.map fun (k, gn, _) => (k.inductiveName, k.outputIndices, gn, k.deriveSort)
-    Specimen.DeriveTotal.deriveTotals members siblings
-
 /-- Compile each SCC component's specs into `(def, instance)` command pairs.
 
     Builds one consistent name mapping per component (`compMeta`) and reuses it as the
@@ -2560,7 +2529,6 @@ def compileSpecComponents (components : List (List SpecKey))
   let parallel := Lean.Option.get (← getOptions) specimen.parallelCodegen
   -- the modes tried for total workers on demand (`specimen.emitTotal`)
   let totalSeen ← IO.mkRef ({} : Std.HashSet SpecKey)
-  let totalRederiveSeen ← IO.mkRef ({} : Std.HashSet SpecKey)
   let mut pending : Array (Array (SpecKey × Name) × Array (SpecKey × Option (Task (Except Exception
       ((TSyntax `command × TSyntax `command) × MessageLog × Nat × Option (String × String)))))) := #[]
   for comp in components do
@@ -2626,13 +2594,6 @@ def compileSpecComponents (components : List (List SpecKey))
         | _ => none
       ensureTotalDeps comp totalSeen
       Specimen.DeriveTotal.deriveTotals comp compSiblings
-      -- what is still without one: schedules derived for totality
-      for (key, _, s) in comp do
-        unless (key.deriveSort == .Checker || key.deriveSort == .Enumerator) && !s.alreadyExists do continue
-        if (← totalRederiveSeen.get).contains key then continue
-        totalRederiveSeen.modify (·.insert key)
-        unless ← liftTermElabM (hasTotalInstance key) do
-          totalRederive key totalRederiveSeen
     -- Each spec's code in a task of its own (`specimen.parallelCodegen`), started now that the
     -- component's floors, which the code calls, are in the environment the task copies.
     if parallel then

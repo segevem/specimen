@@ -1,4 +1,6 @@
 import Specimen.Schedules
+import Specimen.Debug
+import Specimen.SizeChange
 import Lean
 
 /-!
@@ -552,86 +554,17 @@ def getActiveScoreType [Monad m] [MonadOptions m] : m Name := do
   let s : String := Lean.Option.get (← getOptions) specimen.scoreType
   return s.toName
 
-/-! ## Totality
-
-Set while deriving schedules for total workers (`Specimen.DeriveTotal`, `totalRederive`): the active
-bundle is then wrapped (`totalBundle`) so that schedules no total worker can run lose to those it
-can, whatever else they cost. -/
-
-initialize totalScheduleMode : IO.Ref Bool ← IO.mkRef false
-
-/-- A score with, first, how many of a schedule's steps no total worker can take. -/
-structure TotalScore where
-  infinite : Nat
-  inner : Score
-
-instance : Inhabited TotalScore := ⟨⟨0, default⟩⟩
-deriving instance TypeName for TotalScore
-
-def TotalScore.of (s : Score) : TotalScore := (s.val.get? TotalScore).getD ⟨0, s⟩
-
-/-- Whether no total worker can take `step`: a value drawn unconstrained, or a search or check of a
-    mode whose own schedules have such a step (by its score, read from the memo, as the
-    dependency-aware scorer reads costs), or that could not be derived. A mode not derived yet, or
-    in progress, counts as total: the score is then a bound. -/
-def totalStepInfinite (memo : Std.HashMap SpecKey MemoEntry) (step : ScheduleStep) : Nat :=
-  match step with
-  | .Unconstrained .. => 1
-  | .SuchThat _ (.NonRec _) _ | .Check (.NonRec _) _ =>
-    let bad := (collectNonRecDeps [step]).any fun dep =>
-      if dep.kind == .relation || dep.kind == .checker then
-        let k : SpecKey := { inductiveName := dep.inductiveName, outputIndices := dep.outputIndices,
-                             deriveSort := dep.deriveSort }
-        match memo[k]? with
-        | some (.done s) => !s.alreadyExists && (TotalScore.of s.score).infinite > 0
-        | some (.failed _) => true
-        | _ => false
-      else false
-    if bad then 1 else 0
-  | _ => 0
-
-/-- `b`, with totality first: lexicographically, fewer steps no total worker can take, then `b`. A
-    mode's count is its worst constructor's (`> 0` is all that propagates). -/
-def totalBundle (b : ScorerBundle) : ScorerBundle :=
-  let wrap (inf : Nat) (s : Score) : Score :=
-    { val := Dynamic.mk (TotalScore.mk inf s)
-      reprFn := fun d => match d.get? TotalScore with
-        | some t => s!"(∞ {t.infinite}) {b.reprScore t.inner}"
-        | none => "<total score>" }
-  let un := TotalScore.of
-  let maxInf (ss : List Score) : Nat := ss.foldl (fun a s => max a (un s).infinite) 0
-  { b with
-    stepScorer := fun key memo ins step => do
-      return wrap (totalStepInfinite memo step) (← b.stepScorer key memo ins step)
-    scheduleScorer := fun ss =>
-      wrap (ss.foldl (fun a s => a + (un s).infinite) 0) (b.scheduleScorer (ss.map (un · |>.inner)))
-    leafAggregator := fun ls =>
-      wrap (maxInf (ls.map (·.2))) (b.leafAggregator (ls.map fun (n, s) => (n, (un s).inner)))
-    inductiveAggregator := fun ss => wrap (maxInf ss) (b.inductiveAggregator (ss.map (un · |>.inner)))
-    isBetter := fun x y =>
-      let x := un x; let y := un y
-      x.infinite < y.infinite || (x.infinite == y.infinite && b.isBetter x.inner y.inner)
-    combineScores := fun x y => wrap ((un x).infinite + (un y).infinite) (b.combineScores (un x).inner (un y).inner)
-    reprScore := fun s => s.reprFn s.val
-    emptyScore := wrap 0 b.emptyScore
-    penaltyScore := wrap 0 b.penaltyScore
-    worstScore := wrap 1000000 b.worstScore
-    scoreBadness := fun s => b.scoreBadness (un s).inner
-    wholeScheduleScorer := b.wholeScheduleScorer.map fun w => fun key memo ins steps => do
-      return wrap (steps.foldl (fun a st => a + totalStepInfinite memo st) 0) (← w key memo ins steps)
-    -- (the whole-schedule scorer serves the search; its incremental form is the base bundle's alone)
-    incrementalScorer := none }
-
-/-- Resolve the active scoring bundle (for total workers, with totality first). -/
+/-- Resolve the active scoring bundle. -/
 def getActiveScorerBundle : MetaM ScorerBundle := do
   let scoreType ← getActiveScoreType
   let bundles ← scorerBundles.get
-  let bundle := match bundles.find? (·.scoreTypeName == scoreType) with
-    | some bundle => bundle
+  match bundles.find? (·.scoreTypeName == scoreType) with
+  | some bundle => return bundle
+  | none =>
     -- Fall back to first registered bundle
-    | none => bundles[0]?.getD default
-  if ← totalScheduleMode.get then return totalBundle bundle
-  return bundle
+    match bundles[0]? with
+    | some bundle => return bundle
+    | none => return default
 
 ----------------------------------------------
 -- Built-in: default strategy (sum of best)
@@ -1602,6 +1535,11 @@ def max (a b : CallLocality) : CallLocality := if a.toNat ≥ b.toNat then a els
 end CallLocality
 
 structure BudgetAwareScore where
+  /-- Under `specimen.emitTotal`, in a checker or enumerator: steps no finite search can take — a
+      value drawn unconstrained, or a search or check of a mode that is itself unbounded (by its own
+      score, or because its recursion is bounded by no input). Ranked first, so a mode gets a total
+      worker whenever some schedule allows one. Always `0` otherwise, leaving the order as it was. -/
+  unbounded      : Nat := 0
   density        : Density := .Total
   /-- Steps that invent a value for a later check to confirm instead of deriving it. In a
       checker or enumerator an unconstrained (`Total`) producer is such a generate-and-test,
@@ -1628,6 +1566,9 @@ instance : Ord BudgetAwareScore where
     -- `selectivity` outranks `density`: it fires only when a variable some relation
     -- ground-pins is produced from a looser source, and there the pinning producer is
     -- also the more terminating one, so density's reward for free production misleads.
+    -- `unbounded` outranks both: under `specimen.emitTotal` it is what decides whether a checker
+    -- or enumerator can be total at all (`0` otherwise).
+    (compare a.unbounded b.unbounded).then <|
     match compare a.selectivity b.selectivity with
     | .eq => match compare a.density.toNat b.density.toNat with
       | .eq => match compare a.fabrication b.fabrication with
@@ -1645,7 +1586,8 @@ instance : LT BudgetAwareScore := ltOfOrd
 instance : Scorable BudgetAwareScore where
   empty := {}
   combine a b :=
-    { density := Density.max a.density b.density
+    { unbounded := a.unbounded + b.unbounded
+      density := Density.max a.density b.density
       fabrication := a.fabrication + b.fabrication
       selectivity := a.selectivity + b.selectivity
       locality := CallLocality.max a.locality b.locality
@@ -1654,7 +1596,7 @@ instance : Scorable BudgetAwareScore where
   isBetter a b := a < b
   bestOf scores := scores.foldl (fun acc s => if s < acc then s else acc) (scores.headD {})
   uncoveredPenalty := { density := .Partial, varDeps := 0 }
-  worst := { density := .Checking, fabrication := 100, selectivity := 100, locality := .SameIndExt, varDeps := 1000, inputCheckDeps := 100 }
+  worst := { unbounded := 100, density := .Checking, fabrication := 100, selectivity := 100, locality := .SameIndExt, varDeps := 1000, inputCheckDeps := 100 }
   badness s :=
     -- A weighted blend feeding the emitted weight buckets and widget colours; `Ord` above
     -- is what the search orders by. This approximates that order without refining it:
@@ -1677,7 +1619,48 @@ private def classifyLocality (key : SpecKey) (src : Source) : CallLocality :=
     if indName == key.inductiveName then .SameIndExt
     else .External
 
+/-- A mode's inputs that are type parameters (not parts of a value), for the size-change analysis. -/
+def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
+  let some (.inductInfo ii) := (← getEnv).find? sched.key.inductiveName | return []
+  forallTelescopeReducing ii.type fun xs _ => do
+    let mut out := []
+    for h : i in [:xs.size] do
+      if (← inferType xs[i]).isSort then
+        if let some n := sched.argNames[i]? then out := out ++ [n]
+    return out
+
+/-- Whether a step searches or checks a mode no finite search covers (`BudgetAwareScore.unbounded`):
+    its own score says so, or its recursion on itself does not terminate by size change on its
+    inputs (`SizeChange.selfTerminates`, the analysis behind the total workers). A mode not derived
+    yet, in progress, or with an instance of its own counts as bounded, so the score is a bound. -/
+def unboundedDep (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) : MetaM Bool := do
+  match memo[depKey]? with
+  | some (.done s) =>
+    if s.alreadyExists then return false
+    if (Score.unwrap BudgetAwareScore s.score).unbounded > 0 then return true
+    return !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
+  | some (.failed _) => return true
+  | _ => return false
+
 def budgetAwareStepScorer : StepScorer BudgetAwareScore := fun key memo inputVars step => do
+  let total := (key.deriveSort == .Checker || key.deriveSort == .Enumerator) &&
+    Lean.Option.get (← getOptions) specimen.emitTotal
+  let s ← budgetAwareStepScorer₀ key memo inputVars step
+  unless total do return s
+  let unbounded : Nat ← match step with
+    | .Unconstrained .. => pure 1
+    | .SuchThat outputs (.NonRec (indName, args)) _ =>
+      let outputIdxs := outputs.filterMap fun (n, _) =>
+        args.findIdx? fun a => match a with | .Unknown v => v == n | _ => false
+      let depKey : SpecKey := { inductiveName := indName, outputIndices := outputIdxs, deriveSort := .Enumerator }
+      pure (if (← unboundedDep memo depKey) then 1 else 0)
+    | .Check (.NonRec (indName, _)) _ =>
+      let depKey : SpecKey := { inductiveName := indName, outputIndices := [], deriveSort := .Checker }
+      pure (if (← unboundedDep memo depKey) then 1 else 0)
+    | _ => pure 0
+  return { s with unbounded }
+
+where budgetAwareStepScorer₀ : StepScorer BudgetAwareScore := fun key memo inputVars step => do
   -- Checkers/enumerators verify a (mostly) fixed proposition, so any value they
   -- produce via an unconstrained/`Total` producer is fabricated and must be
   -- confirmed downstream — a generate-and-test. Flag those as `fabrication`.

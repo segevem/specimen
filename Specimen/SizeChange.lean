@@ -1,3 +1,5 @@
+import Specimen.Schedules
+
 /-!
 # Size-change termination, and the measures Lean checks
 
@@ -19,6 +21,8 @@ lexicographic tuple of them, each call equal on a prefix and decreasing after it
 terminates without any of these keeps its fuelled workers. The analysis need not be exact: Lean
 checks the certificate, and a wrong one is rolled back.
 -/
+
+open Lean Schedules
 
 namespace Specimen.SizeChange
 
@@ -179,5 +183,121 @@ where
           if let some r := go rest (acc.mapIdx fun f l => l ++ [asg[f]!]) (left - 1) then
             return some r
     return none
+
+/-! ## Calls, read off schedules -/
+
+/-- The variables a pattern binds, each with how many constructors deep. A nullary constructor written
+    as a name binds nothing. -/
+partial def patDepths (env : Environment) : Pattern → Nat → List (Name × Nat)
+  | .UnknownPattern u, d => if env.isConstructor u then [] else [(u, d)]
+  | .CtorPattern _ args, d => args.flatMap (patDepths env · (d + 1))
+  | .LitPattern _, _ => []
+
+/-- The caller's input an argument is built from, and how many constructors below it it is: a
+    variable's depth, less one for each constructor the argument adds around it (`y :: rest`, from
+    `x :: y :: rest`, is one below). Arguments mentioning no variable (types, literals) are passed
+    over; one mentioning two inputs has none. -/
+partial def argOrigin (orig : Std.HashMap Name (List (Nat × Nat))) (types : List Name) :
+    ConstructorExpr → List (Nat × Int × Bool)
+  | .Unknown v => (orig[v]?.getD []).map fun (i, d) => (i, (d : Int), d == 0)
+  | .Ctor _ args =>
+    -- a constructor's type arguments (the relation's type parameters) are not parts of the value
+    let os := (args.filter fun a => (varsInConstructorExpr a).any (!types.contains ·)).map
+      (argOrigin orig types)
+    match os with
+    | [] => []
+    | o :: _ =>
+      -- an input every part is part of, and the least depth below it, less this constructor
+      (o.map (·.1)).eraseDups.filterMap fun i =>
+        let ds := os.map fun l => (l.filter (·.1 == i)).map (·.2.1)
+        if ds.any (·.isEmpty) then none
+        else some (i, (ds.map fun d => d.foldl max (d.head!)).foldl min (ds.head!.head!) - 1, false)
+  | _ => []
+
+/-- `e` with each variable matched against a pattern replaced by it, and each variable by the
+    representative of the variables an equation made equal to it. -/
+partial def expandCE (shape : Std.HashMap Name ConstructorExpr) (rep : Std.HashMap Name Name)
+    (fuel : Nat) : ConstructorExpr → ConstructorExpr
+  | .Unknown v =>
+    match fuel, shape[v]? with
+    | fuel + 1, some e => expandCE shape rep fuel e
+    | _, _ => .Unknown ((rep[v]?).getD v)
+  | .Ctor c args =>
+    -- (a pattern leaves out a constructor's type arguments, an expression has them)
+    .Ctor c ((args.filter fun | .TyCtor .. | .Hole | .CSort _ => false | _ => true).map
+      (expandCE shape rep fuel))
+  | .TyCtor c args => .TyCtor c (args.map (expandCE shape rep fuel))
+  | .FuncApp f args => .FuncApp f (args.map (expandCE shape rep fuel))
+  | e => e
+
+/-- A rule's calls: the callee, and for each of its arguments the caller's inputs it is a part of, how
+    many constructors below each, and whether it is that input. -/
+def ruleCalls (env : Environment) (inputs types : List Name) (steps : List ScheduleStep) :
+    List (Name × List (List (Nat × Int × Bool))) := Id.run do
+  let mut orig : Std.HashMap Name (List (Nat × Nat)) := {}
+  for (x, i) in inputs.zipIdx do orig := orig.insert x [(i, 0)]
+  -- what each matched variable is, and which variables an equation made one
+  let mut shape : Std.HashMap Name ConstructorExpr := {}
+  let mut rep : Std.HashMap Name Name := {}
+  let mut calls := []
+  for step in steps do
+    match step with
+    | .Match _ s p =>
+      shape := shape.insert s (constructorExprOfPattern p)
+      for (i, d) in orig[s]?.getD [] do
+        for (v, k) in patDepths env p 0 do
+          orig := orig.insert v ((orig[v]?.getD []) ++ [(i, d + k)])
+    -- an equation between variables: each is a part of what the other is
+    | .Check (.NonRec (``Eq, args)) true =>
+      match args.reverse with
+      | .Unknown v :: .Unknown u :: _ =>
+        let ou := orig[u]?.getD []
+        let ov := orig[v]?.getD []
+        orig := (orig.insert u (ou ++ ov)).insert v (ov ++ ou)
+        let r := (rep[u]?).getD u
+        rep := (rep.insert v r).insert u r
+        rep := rep.fold (init := rep) fun acc k r' => if r' == v then acc.insert k r else acc
+      | _ => pure ()
+    | .Check (.Rec f args) _ | .Check (.MutRec f args) _
+    | .SuchThat _ (.Rec f args) _ | .SuchThat _ (.MutRec f args) _ =>
+      -- an argument rebuilding an input (given the equations) is that input
+      let same (a : ConstructorExpr) (i : Nat) : Bool :=
+        expandCE shape rep 32 a == expandCE shape rep 32 (.Unknown inputs[i]!)
+      calls := calls ++ [(f, args.map fun a =>
+        let os := argOrigin orig types a
+        let eq := (List.range inputs.length).filter (same a)
+        os.filter (fun (i, _, _) => !eq.contains i) ++ eq.map fun i => (i, (0 : Int), true))]
+    | _ => pure ()
+  return calls
+
+
+/-- A mode's calls to itself, as call matrices over its inputs (`types`: those that are type
+    parameters, not parts of a value). Calls to other modes are left out. -/
+def selfCalls (env : Environment) (sched : InductiveSchedule) (types : List Name) (depth : Nat := 2) :
+    List Call := Id.run do
+  let outs := sched.key.outputIndices
+  let inputs := (sched.argNames.zipIdx.filter fun (_, i) => !outs.contains i).map (·.1)
+  let mut out : List Call := []
+  for (_, (steps, _)) in sched.baseSchedules ++ sched.recSchedules do
+    -- (only the calls to itself: a schedule's `Rec`, not its `MutRec`s)
+    let own := steps.filter fun
+      | .Check (.MutRec ..) _ | .SuchThat _ (.MutRec ..) _ | .Unconstrained _ (.MutRec ..) _ => false
+      | _ => true
+    for (_, args) in ruleCalls env inputs types own do
+      let mut mat : Array (Array (Option Entry)) := Array.replicate inputs.length (Array.replicate inputs.length none)
+      for (os, j) in args.zipIdx do
+        for (i, d, ident) in os do
+          if i < inputs.length && j < inputs.length then
+            let e : Entry := { weight := cap depth d, ident }
+            mat := mat.set! i (mat[i]!.set! j (some (match mat[i]![j]! with
+              | some e' => e'.best e
+              | none => e)))
+      out := { caller := 0, callee := 0, m := mat } :: out
+  return out
+
+/-- Whether a mode's recursion on itself terminates by size change on its inputs (or it has none). -/
+def selfTerminates (env : Environment) (sched : InductiveSchedule) (types : List Name) : Bool :=
+  let calls := selfCalls env sched types
+  calls.isEmpty || terminates 2 calls != some false
 
 end Specimen.SizeChange
