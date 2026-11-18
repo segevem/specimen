@@ -2514,7 +2514,15 @@ def compileSpecComponents (components : List (List SpecKey))
                 let n ← liftTermElabM (Scoring.unboundedSteps reader k finalMemo st)
                 if n > 0 then
                   let dep := match collectNonRecDeps [st] with
-                    | d :: _ => s!"{d.inductiveName}{d.outputIndices} {repr d.deriveSort}"
+                    | d :: _ =>
+                      let dk : SpecKey := { inductiveName := d.inductiveName, outputIndices := d.outputIndices,
+                                            deriveSort := d.deriveSort }
+                      let st := match finalMemo[dk]? with
+                        | some (.done s) => if s.alreadyExists then "exists" else "derived"
+                        | some (.failed m) => s!"failed: {m.take 60}"
+                        | some .inProgress => "in progress"
+                        | none => "absent"
+                      s!"{d.inductiveName}{d.outputIndices} {repr d.deriveSort} [{st}]"
                     | [] => "(draw)"
                   IO.eprintln s!"  {c.componentsRev.head!}: {ppStep st}  ⇐ {dep}"
   let mut pending : Array (Array (SpecKey × Name) × Array (SpecKey × Option (Task (Except Exception
