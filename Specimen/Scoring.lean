@@ -1676,7 +1676,8 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
     bounded, so the score is a bound. -/
 def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) :
     MetaM Bool := do
-  -- a proposition that is not a relation (`a < b`, `a = b`) is decided, not searched
+  -- a proposition that is not a relation (`a < b`) is decided, not searched; an equation, solved
+  if depKey.inductiveName == ``Eq then return false
   unless ← isInductive depKey.inductiveName do return false
   match memo[depKey]? with
   | some (.done s) =>

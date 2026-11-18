@@ -15,6 +15,7 @@ import Specimen.Utils
 import Specimen.Debug
 import Specimen.DeriveFloors
 import Specimen.DeriveTotal
+import Specimen.ScoringInversion
 import Plausible.Arbitrary
 
 import Lean.Elab.Command
@@ -2499,8 +2500,19 @@ def compileSpecComponents (components : List (List SpecKey))
           let sc := bundle.reprScore s.score
           if !(sc.splitOn "unbounded := 0,").length > 1 then
             IO.eprintln s!"=== UNBOUNDED {k.inductiveName}{k.outputIndices}: {sc.take 120}"
+            -- the steps that count, each with the mode it searches or checks
+            let reader (d : Score) : Nat :=
+              match d.val.get? Scoring.InversionAwareScore with
+              | some x => x.base.unbounded
+              | none => (Scoring.Score.unwrap Scoring.BudgetAwareScore d).unbounded
             for (c, (steps, _)) in s.baseSchedules ++ s.recSchedules do
-              IO.eprintln s!"  {c}: {steps.map ppStep}"
+              for st in steps do
+                let n ← liftTermElabM (Scoring.unboundedSteps reader k finalMemo st)
+                if n > 0 then
+                  let dep := match collectNonRecDeps [st] with
+                    | d :: _ => s!"{d.inductiveName}{d.outputIndices} {repr d.deriveSort}"
+                    | [] => "(draw)"
+                  IO.eprintln s!"  {c.componentsRev.head!}: {ppStep st}  ⇐ {dep}"
   let mut pending : Array (Array (SpecKey × Name) × Array (SpecKey × Option (Task (Except Exception
       ((TSyntax `command × TSyntax `command) × MessageLog × Nat × Option (String × String)))))) := #[]
   for comp in components do
