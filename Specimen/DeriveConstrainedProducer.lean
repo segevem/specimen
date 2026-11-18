@@ -3026,32 +3026,83 @@ def elabDeriveMutual : CommandElab := fun stx => do
           logInfo m!"specimen.cycleFixpoint: round {round + 1}: {keys.length} re-derived, \
             {changed.size} changed{if changed.isEmpty then "" else s!": {changed.toList.map fun k => s!"{k.inductiveName}{k.outputIndices}"}"}"
           if changed.isEmpty then break
-        -- `specimen.emitTotal`: finiteness over the whole memo (a greatest fixpoint in each cycle),
-        -- then the searches of the modes that use a mode found infinite re-run, seeing it, until
-        -- none is found: a mode is infinite only when none of its candidates is finite.
+        -- `specimen.emitTotal`: finiteness as a greatest fixpoint over the candidates, by removal.
+        -- A mode's value is read off its chosen schedule, every other mode's from its entry (a mode
+        -- not found infinite reads as finite). A mode whose schedule reads infinite chose it before
+        -- that was known, so its search re-runs, seeing it; it is infinite only if it still reads
+        -- so, and then the modes that use it are checked again. Every mode starts finite. (Not `solve`'s fixpoint through the
+        -- chosen schedules: a cycle one of whose members chose an infinite schedule would be found
+        -- infinite throughout, and the member's search, re-run, would read its alternatives so.)
         if Lean.Option.get (← getOptions) specimen.emitTotal then
-          for round in [:16] do
-            let m ← memo.get
-            let keys := m.toList.filterMap fun (k, e) => match e with
-              | MemoEntry.done s => if !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
-                then some k else none
-              | _ => none
-            let changed ← liftTermElabM <| Specimen.finiteness.solve memo keys
-            let m ← memo.get
-            let infinite := changed.filter fun k => match m[k]? with
-              | some (MemoEntry.done s) => !((Specimen.finiteness.stored s).getD ⟨true⟩).finite
-              | _ => false
-            let dependents := keys.filter fun k => !infinite.contains k && match m[k]? with
-              | some (MemoEntry.done s) => (s.baseSchedules ++ s.recSchedules).any fun (_, (steps, _)) =>
-                  steps.any fun st => (Specimen.ModeProperty.stepDeps st).any infinite.contains
-              | _ => false
-            if Lean.Option.get (← getOptions) specimen.reportTotal then
-              logInfo m!"specimen.emitTotal: finiteness round {round + 1}: {infinite.length} found infinite, \
-                {dependents.length} re-derived"
-            if infinite.isEmpty || dependents.isEmpty then break
-            for k in dependents do
+          let isTotalKey (k : SpecKey) (e : MemoEntry) : Bool := match e with
+            | MemoEntry.done s => !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
+            | _ => false
+          let finiteIn (m : Std.HashMap SpecKey MemoEntry) (k : SpecKey) : Bool := match m[k]? with
+            | some (MemoEntry.done s) => ((Specimen.finiteness.stored s).getD ⟨true⟩).finite
+            | _ => true
+          let mut pending := (← memo.get).toList.filterMap fun (k, e) => if isTotalKey k e then some k else none
+          -- (from the top: a value stored as a derivation finished read modes finished after its
+          -- search chose, so a mode it found infinite may have had a finite alternative)
+          for k in pending do Specimen.finiteness.store memo k ⟨true⟩
+          let mut rederived : Nat := 0
+          for round in [:64] do
+            let mut found : List SpecKey := []
+            for k in pending do
+              let m ← memo.get
+              unless finiteIn m k do continue
+              let v ← liftTermElabM <| Specimen.finiteness.ofEntry (Specimen.finiteness.read m) k m[k]?
+              if v.finite then continue
               memo.modify (·.erase k)
               let _ ← liftTermElabM <| deriveBestInductiveSchedule k memo
+              rederived := rederived + 1
+              let m ← memo.get
+              -- (its value read again: the search stored it reading its own entry as not known)
+              let v ← liftTermElabM <| Specimen.finiteness.ofEntry (Specimen.finiteness.read m) k m[k]?
+              Specimen.finiteness.store memo k v
+              if !v.finite then
+                found := k :: found
+                if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+                  if let some (MemoEntry.done s) := m[k]? then
+                    let mut whys : List String := []
+                    for (c, (steps, _)) in s.baseSchedules ++ s.recSchedules do
+                      for st in steps do
+                        let w ← liftTermElabM <| Specimen.finiteness.step (Specimen.finiteness.read m) st
+                        if !w.finite then
+                          let deps := (Specimen.ModeProperty.stepDeps st).map fun d => s!"{d.inductiveName.getString!}{d.outputIndices}"
+                          whys := whys ++ [s!"{c.componentsRev.head!}: {(ppStep st).take 80} {deps}"]
+                          break
+                    if whys.isEmpty then
+                      let calls := Specimen.SizeChange.selfCalls (← getEnv) s (← liftTermElabM <| Specimen.typeArgNames s)
+                      whys := [toString (s!"size change: {repr (calls.map (·.m))}".take 600)]
+                    IO.eprintln s!"=== MARK r{round} #{rederived} {k.inductiveName.getString!}{k.outputIndices} {repr k.deriveSort}: {whys.take 4}"
+            let m ← memo.get
+            pending := m.toList.filterMap fun (k, e) =>
+              if isTotalKey k e && finiteIn m k && match e with
+                | MemoEntry.done s => (s.baseSchedules ++ s.recSchedules).any fun (_, (steps, _)) =>
+                    steps.any fun st => (Specimen.ModeProperty.stepDeps st).any found.contains
+                | _ => false
+              then some k else none
+            if Lean.Option.get (← getOptions) specimen.reportTotal then
+              logInfo m!"specimen.emitTotal: finiteness round {round + 1}: {found.length} found infinite, \
+                {pending.length} to check, {rederived} re-derived so far"
+            if found.isEmpty || pending.isEmpty then break
+          -- (debugging: each mode found infinite, with a constructor and step that make it so)
+          if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+            let m ← memo.get
+            for (k, e) in m.toList do
+              unless isTotalKey k e && !finiteIn m k do continue
+              let MemoEntry.done s := e | continue
+              let mut whys : List String := []
+              for (c, (steps, _)) in s.baseSchedules ++ s.recSchedules do
+                for st in steps do
+                  let v ← liftTermElabM <| Specimen.finiteness.step (Specimen.finiteness.read m) st
+                  if !v.finite then
+                    let deps := (Specimen.ModeProperty.stepDeps st).map fun d => s!"{d.inductiveName}{d.outputIndices}"
+                    whys := whys ++ [s!"{c.componentsRev.head!}: {(ppStep st).take 120} {deps}"]
+                    break
+              if whys.isEmpty then whys := ["its recursion (size change)"]
+              IO.eprintln s!"=== INFINITE {k.inductiveName}{k.outputIndices} {repr k.deriveSort}: {whys.head!.take 250}"
+              for w in whys do IO.eprintln s!"===   CTOR {k.inductiveName}{k.outputIndices} {w}"
         let tSearch ← IO.monoMsNow
         -- DFS from roots to find actually-used deps
         let finalMemo ← memo.get

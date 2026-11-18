@@ -200,6 +200,10 @@ partial def patDepths (env : Environment) : Pattern → Nat → List (Name × Na
 partial def argOrigin (orig : Std.HashMap Name (List (Nat × Nat))) (types : List Name) :
     ConstructorExpr → List (Nat × Int × Bool)
   | .Unknown v => (orig[v]?.getD []).map fun (i, d) => (i, (d : Int), d == 0)
+  -- (`id e`, which a rule writes to fix a mode, is `e`)
+  | .FuncApp ``id args => match args.getLast? with
+    | some a => argOrigin orig types a
+    | none => []
   | .Ctor _ args =>
     -- a constructor's type arguments (the relation's type parameters) are not parts of the value
     let os := (args.filter fun a => (varsInConstructorExpr a).any (!types.contains ·)).map
@@ -227,6 +231,9 @@ partial def expandCE (shape : Std.HashMap Name ConstructorExpr) (rep : Std.HashM
     .Ctor c ((args.filter fun | .TyCtor .. | .Hole | .CSort _ => false | _ => true).map
       (expandCE shape rep fuel))
   | .TyCtor c args => .TyCtor c (args.map (expandCE shape rep fuel))
+  | .FuncApp ``id args => match args.getLast? with
+    | some a => expandCE shape rep fuel a
+    | none => .FuncApp ``id []
   | .FuncApp f args => .FuncApp f (args.map (expandCE shape rep fuel))
   | e => e
 
