@@ -1,6 +1,7 @@
 import Specimen.MExp
 import Specimen.Schedules
 import Specimen.Debug
+import Specimen.EnumAny
 import Lean.Elab.Command
 
 /-!
@@ -34,30 +35,49 @@ namespace Specimen.DeriveTotal
 
 open Schedules MExp
 
-/-- The total worker of the fuelled worker `w`, and its law. -/
-def totalName (w : Name) : Name := w ++ `dec
-def lawName (w : Name) : Name := w ++ `dec_iff
+/-- The total worker of the fuelled worker `w`, and its law: `w.dec` for a checker, `w.any` for an
+    enumerator. -/
+def totalName (w : Name) (enum : Bool) : Name := if enum then w ++ `any else w ++ `dec
+def lawName (w : Name) (enum : Bool) : Name := if enum then w ++ `any_iff else w ++ `dec_iff
 
-/-- A checker of a block, as the total worker reads it. -/
+/-- A constructor's schedule: its steps, their calls named by worker, and (an enumerator's) the
+    outputs its conclusion produces. -/
+structure Rule where
+  ctor : Name
+  steps : List ScheduleStep
+  outs : List ConstructorExpr
+  deriving Inhabited
+
+/-- A checker or enumerator of a block, as the total worker reads it. -/
 structure Member where
   key : SpecKey
   /-- The fuelled worker's name; its calls name the block's other workers this way. -/
   worker : Name
-  /-- The schedule's names for the inputs (every argument, for a checker). -/
+  enum : Bool
+  /-- The schedule's names for the relation's arguments, its inputs, and its outputs with their types. -/
+  args : List Name
   inputs : List Name
+  outputs : List (Name × Term)
+  /-- The inputs' binders, and whether each input's type is recursive (structural recursion on it
+      is possible). -/
   binders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder)
-  /-- Each constructor's schedule, in the relation's constructor order, its calls named by worker. -/
-  rules : List (Name × List ScheduleStep)
+  recInputs : List Bool
+  /-- Each constructor's schedule, in the relation's constructor order. -/
+  rules : List Rule
   deriving Inhabited
 
-/-- Why `step` keeps its checker fuelled, if it does. `block` is the workers that may get total ones. -/
-def unsupported (block : List Name) : ScheduleStep → Option String
+/-- Why `step` keeps its worker fuelled, if it does. `block` is the workers that may get total ones,
+    each with whether it is an enumerator. -/
+def unsupported (block : List (Name × Bool)) : ScheduleStep → Option String
   | .Match .. | .Check (.NonRec _) _ => none
   | .Check (.Rec f _) true | .Check (.MutRec f _) true =>
-    if block.contains f then none else some s!"calls {f}, which has no total worker"
+    if block.contains (f, false) then none else some s!"calls {f}, which has no total worker"
   | .Check _ false => some "a negated recursive check"
+  | .SuchThat _ (.Rec f _) .Enumerator | .SuchThat _ (.MutRec f _) .Enumerator =>
+    if block.contains (f, true) then none else some s!"searches with {f}, which has no total worker"
+  | .SuchThat [_] (.NonRec _) .Enumerator => none
+  | .SuchThat vs _ _ => some s!"chooses {vs.map (·.1)}"
   | .Unconstrained v .. => some s!"chooses {v}"
-  | .SuchThat vs .. => some s!"chooses {vs.map (·.1)}"
 
 /-- The variables a pattern binds, each with how many constructors deep. A nullary constructor written
     as a name binds nothing. -/
@@ -97,7 +117,8 @@ def ruleCalls (env : Environment) (inputs : List Name) (steps : List ScheduleSte
     | .Match _ s p =>
       if let some (i, d) := orig[s]? then
         for (v, k) in patDepths env p 0 do orig := orig.insert v (i, d + k)
-    | .Check (.Rec f args) _ | .Check (.MutRec f args) _ =>
+    | .Check (.Rec f args) _ | .Check (.MutRec f args) _
+    | .SuchThat _ (.Rec f args) _ | .SuchThat _ (.MutRec f args) _ =>
       calls := calls ++ [(f, args.map (argOrigin orig))]
     | _ => pure ()
   return calls
@@ -107,7 +128,7 @@ def ruleCalls (env : Environment) (inputs : List Name) (steps : List ScheduleSte
     calls, which needs none. -/
 def structuralCerts (env : Environment) (ms : Array Member) (limit : Nat := 16) :
     Option (List (Array Nat)) := Id.run do
-  let calls := ms.map fun m => m.rules.flatMap fun (_, st) => ruleCalls env m.inputs st
+  let calls := ms.map fun m => m.rules.flatMap fun r => ruleCalls env m.inputs r.steps
   if calls.all (·.isEmpty) then return none
   let idx (w : Name) : Option Nat := ms.findIdx? (·.worker == w)
   let decreases (pf : Nat) (pg : Nat) (args : List (Option (Nat × Int))) : Bool :=
@@ -142,10 +163,22 @@ def hypTerm : HypothesisExpr → TermElabM Term
     let as ← args.toArray.mapM ctorTerm
     `(@$(mkIdent n) $as*)
 
-/-- A constructor's disjunct. -/
-def ruleBody (env : Environment) (steps : List ScheduleStep) : TermElabM Term := do
-  let mut body ← `(true)
-  for step in steps.reverse do
+/-- `fun (v : T) … => body` over a search's variables. -/
+def lams (vs : List (Name × Option ConstructorExpr)) (body : Term) : TermElabM Term := do
+  let mut t := body
+  for (v, ty) in vs.reverse do
+    t ← match ty with
+      | some ty => do `(fun ($(mkIdent v) : $(← ctorTerm ty)) => $t)
+      | none => `(fun $(mkIdent v):ident => $t)
+  return t
+
+/-- A constructor's disjunct; `kont` is an enumerator's continuation. -/
+def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (r : Rule) : TermElabM Term := do
+  let mut body ← if enum then do
+      let os ← r.outs.toArray.mapM ctorTerm
+      `($kont $os*)
+    else `(true)
+  for step in r.steps.reverse do
     body ← match step with
       | .Match explicit s p => do
         let lhs ← compilePattern explicit p
@@ -156,31 +189,49 @@ def ruleBody (env : Environment) (steps : List ScheduleStep) : TermElabM Term :=
         if pol then `(if _ : $h then $body else false) else `(if _ : $h then false else $body)
       | .Check (.Rec f args) _ | .Check (.MutRec f args) _ => do
         let as ← args.toArray.mapM ctorTerm
-        `($(mkIdent (totalName f)) $as* && $body)
+        `($(mkIdent (totalName f false)) $as* && $body)
+      | .SuchThat vs (.Rec f args) _ | .SuchThat vs (.MutRec f args) _ => do
+        let as ← args.toArray.mapM ctorTerm
+        `($(mkIdent (totalName f true)) $as* $(← lams vs body))
+      | .SuchThat vs (.NonRec hyp) _ => do
+        `(@Specimen.EnumAny.any _ $(← lams vs (← hypTerm hyp)) _ $(← lams vs body))
       | _ => throwError "DeriveTotal: unsupported step"
   return body
 
-/-- (→) for one disjunct, `h` its hypothesis: split it, then apply the constructor. -/
-def fwdScript (rel ctor : Name) (steps : List ScheduleStep) : TermElabM (TSyntax `tactic) := do
+/-- (→) for one disjunct, `h` its hypothesis: split it, then apply the constructor (an enumerator's
+    conclusion outputs read off `h`, the continuation's acceptance). -/
+def fwdScript (enum : Bool) (r : Rule) : TermElabM (TSyntax `tactic) := do
   let mut ts : Array (TSyntax `tactic) := #[]
-  for step in steps do
+  for step in r.steps do
     match step with
     | .Match .. | .Check (.NonRec _) _ =>
       ts := ts.push (← `(tactic| (try split at h) <;> try contradiction))
     | .Check (.Rec f _) _ | .Check (.MutRec f _) _ =>
       ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := (Bool.and_eq_true _ _).mp h))
-      ts := ts.push (← `(tactic| rw [$(mkIdent (lawName f)):ident] at hr))
-    | _ => throwError "DeriveTotal: unsupported step"
-  let _ := rel
+      ts := ts.push (← `(tactic| rw [$(mkIdent (lawName f false)):ident] at hr))
+    | .SuchThat vs src _ =>
+      let law := match src with
+        | .Rec f _ | .MutRec f _ => mkIdent (lawName f true)
+        | .NonRec _ => mkIdent ``Specimen.EnumAny.any_iff
+      ts := ts.push (← `(tactic| rw [$law:ident] at h))
+      for (v, _) in vs do
+        ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, h⟩ := h))
+      ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := h))
+      ts := ts.push (← `(tactic| try dsimp only at h))
+    | .Unconstrained .. => throwError "DeriveTotal: unsupported step"
   ts := ts.push (← `(tactic| subst_vars))
-  ts := ts.push (← `(tactic| apply $(mkIdent ctor) <;> first | assumption | rfl))
+  if enum then
+    let holes ← r.outs.toArray.mapM fun _ => `(_)
+    ts := ts.push (← `(tactic| refine ⟨$[$holes],*, ?_, h⟩))
+  ts := ts.push (← `(tactic| apply $(mkIdent r.ctor) <;> first | assumption | rfl))
   let gs ← ts.mapM fun t => `(tactic| all_goals $t:tactic)
   `(tactic| ($[$gs]*))
 
-/-- (←) for one constructor, its disjunct chosen: discharge its steps by the constructor's premises. -/
-def bwdScript (steps : List ScheduleStep) : TermElabM (TSyntax `tactic) := do
+/-- (←) for one constructor, its disjunct chosen: discharge its steps by the constructor's premises
+    (an enumerator's final step, the continuation, by `hk`). -/
+def bwdScript (enum : Bool) (r : Rule) : TermElabM (TSyntax `tactic) := do
   let mut ts : Array (TSyntax `tactic) := #[]
-  for step in steps do
+  for step in r.steps do
     ts := ts.push (← `(tactic| try dsimp only))
     match step with
     | .Match .. => pure ()
@@ -188,10 +239,21 @@ def bwdScript (steps : List ScheduleStep) : TermElabM (TSyntax `tactic) := do
       ts := ts.push (← `(tactic| split <;> try contradiction))
     | .Check (.Rec f _) _ | .Check (.MutRec f _) _ =>
       ts := ts.push (← `(tactic|
-        refine (Bool.and_eq_true _ _).mpr ⟨by rw [$(mkIdent (lawName f)):ident]; assumption, ?_⟩))
-    | _ => throwError "DeriveTotal: unsupported step"
+        refine (Bool.and_eq_true _ _).mpr ⟨by rw [$(mkIdent (lawName f false)):ident]; assumption, ?_⟩))
+    | .SuchThat vs src _ =>
+      let law := match src with
+        | .Rec f _ | .MutRec f _ => mkIdent (lawName f true)
+        | .NonRec _ => mkIdent ``Specimen.EnumAny.any_iff
+      ts := ts.push (← `(tactic| rw [$law:ident]))
+      let holes ← vs.toArray.mapM fun _ => `(_)
+      ts := ts.push (← `(tactic| refine ⟨$[$holes],*, by assumption, ?_⟩))
+      ts := ts.push (← `(tactic| try dsimp only))
+    | .Unconstrained .. => throwError "DeriveTotal: unsupported step"
   ts := ts.push (← `(tactic| try dsimp only))
-  ts := ts.push (← `(tactic| rfl))
+  if enum then
+    ts := ts.push (← `(tactic| exact hk))
+  else
+    ts := ts.push (← `(tactic| rfl))
   let gs ← ts.mapM fun t => `(tactic| all_goals $t:tactic)
   `(tactic| ($[$gs]*))
 
@@ -213,55 +275,76 @@ partial def patCtors : Pattern → List Name
   | .CtorPattern c args => c :: args.flatMap patCtors
   | .LitPattern _ => []
 
-/-- The block's definitions, laws and instances, with the structural certificate `cert`. -/
+/-- The block's definitions, laws and instances, with the certificate `cert` (structural, or `wf`). -/
 def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)) (wf : Bool := false) :
     TermElabM (Array (TSyntax `command)) := do
   let mut defs : Array (TSyntax `command) := #[]
   let mut laws : Array (TSyntax `command) := #[]
   let mut insts : Array (TSyntax `command) := #[]
-  -- the constructors' `sizeOf` equations, for the laws' termination proofs
+  -- the constructors' `sizeOf` equations, for the termination proofs
   let mut specs : Array Ident := #[]
   for m in ms do
-    for (_, steps) in m.rules do
-      for step in steps do
+    for r in m.rules do
+      for step in r.steps do
         let cs := match step with
           | .Match _ _ p => patCtors p
-          | .Check (.Rec _ args) _ | .Check (.MutRec _ args) _ => args.flatMap exprCtors
+          | .Check (.Rec _ args) _ | .Check (.MutRec _ args) _
+          | .SuchThat _ (.Rec _ args) _ | .SuchThat _ (.MutRec _ args) _ => args.flatMap exprCtors
           | _ => []
         for c in cs do
           let n := c ++ `sizeOf_spec
           if env.contains n && !specs.any (·.getId == n) then specs := specs.push (mkIdent n)
+  let kont := mkIdent `kont
   for h : f in [:ms.size] do
     let m := ms[f]
-    let bs := m.binders
-    let w := mkIdent (totalName m.worker)
+    let w := mkIdent (totalName m.worker m.enum)
     let ins : Array Term := m.inputs.toArray.map fun n => mkIdent n
+    let args : Array Term := m.args.toArray.map fun n => mkIdent n
+    let outs : Array Term := m.outputs.toArray.map fun (n, _) => mkIdent n
+    -- an enumerator's continuation
+    let mut kty : Term ← `(Bool)
+    for (_, ty) in m.outputs.reverse do kty ← `($ty → $kty)
+    let kb ← `(Lean.Parser.Term.bracketedBinderF| ($kont : $kty))
+    let bs := if m.enum then m.binders.push kb else m.binders
+    let call : Term ← if m.enum then `($w $ins* $kont) else `($w $ins*)
     let n := m.rules.length
     let mut disj : Term ← `(false)
     for h : i in [:n] do
-      let d ← ruleBody env m.rules[i].2
+      let d ← ruleBody env m.enum kont m.rules[i]
       disj ← if i == 0 then `(($d)) else `($disj || ($d))
     let rel := mkIdent m.key.inductiveName
-    let eqDef := mkIdent (totalName m.worker ++ `eq_def)
+    let eqDef := mkIdent (totalName m.worker m.enum ++ `eq_def)
     -- (→): split the disjunction, then each disjunct
-    let mut fwd : TSyntax `tactic ← fwdScript m.key.inductiveName m.rules[0]!.1 m.rules[0]!.2
+    -- (the disjunctions are `hd`, the disjunct `h`: a `split at h` can reorder the context, and the
+    -- leaves' `h` must not find a shadowed disjunction)
+    let mut fwd : TSyntax `tactic ← fwdScript m.enum m.rules[0]!
     for h : i in [1:n] do
-      let t ← fwdScript m.key.inductiveName m.rules[i]!.1 m.rules[i]!.2
-      fwd ← `(tactic| exact Or.elim h (fun h => by $fwd:tactic) (fun h => by $t:tactic))
+      let t ← fwdScript m.enum m.rules[i]
+      fwd ← if i == 1 then `(tactic| exact Or.elim hd (fun h => by $fwd:tactic) (fun h => by $t:tactic))
+        else `(tactic| exact Or.elim hd (fun hd => by $fwd:tactic) (fun h => by $t:tactic))
     -- (←): each constructor, its disjunct
-    let mut bwds : Array (TSyntax `tactic) := #[]
+    let mut nexts : Array (TSyntax `tactic) := #[]
     for h : i in [:n] do
       let path ← disjPath i n
-      let t ← bwdScript m.rules[i].2
-      bwds := bwds.push (← `(tactic| (refine $path; $t:tactic)))
-    let lawId := mkIdent (lawName m.worker)
-    let stmt ← `($w $ins* = true ↔ @$rel $ins*)
-    let nexts ← bwds.mapM fun t => `(tactic| next => $t:tactic)
-    let bwd ← `(tactic| (cases h; $[$nexts]*))
+      let t ← bwdScript m.enum m.rules[i]
+      nexts := nexts.push (← `(tactic| next => (refine $path; $t:tactic)))
+    let lawId := mkIdent (lawName m.worker m.enum)
+    let stmt ← if m.enum then do
+        let mut rhs : Term ← `(@$rel $args* ∧ $kont $outs* = true)
+        for (o, ty) in m.outputs.reverse do rhs ← `(Exists fun ($(mkIdent o) : $ty) => $rhs)
+        `($call = true ↔ $rhs)
+      else `($call = true ↔ @$rel $args*)
+    let bwd ← if m.enum then
+        let mut ts : Array (TSyntax `tactic) := #[]
+        for (o, _) in m.outputs do ts := ts.push (← `(tactic| obtain ⟨$(mkIdent o):ident, h⟩ := h))
+        `(tactic| ($[$ts]* ; obtain ⟨hr, hk⟩ := h; cases hr; $[$nexts]*))
+      else `(tactic| (cases h; $[$nexts]*))
+    let split ← if n == 1 then `(tactic| refine ⟨fun h => ?_, fun h => ?_⟩)
+      else `(tactic| refine ⟨fun hd => ?_, fun h => ?_⟩)
     let proof ← `(tacticSeq|
       rw [$eqDef:ident]
       try simp only [Bool.or_eq_true]
-      refine ⟨fun h => ?_, fun h => ?_⟩
+      $split:tactic
       next => $fwd:tactic
       next => $bwd:tactic)
     match cert with
@@ -278,13 +361,19 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
     | none =>
       defs := defs.push (← `(command| def $w:ident $bs* : Bool := $disj))
       laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof))
-    insts := insts.push (← `(command| instance $bs:bracketedBinder* : Decidable (@$rel $ins*) :=
-      decidable_of_iff _ ($lawId $ins*)))
+    let ibs := m.binders
+    if m.enum then
+      if let [(o, ty)] := m.outputs then
+        insts := insts.push (← `(command| instance $ibs:bracketedBinder* :
+            Specimen.EnumAny $ty (fun $(mkIdent o):ident => @$rel $args*) :=
+          ⟨fun $kont => $w $ins* $kont, fun $kont => $lawId $ins* $kont⟩))
+    else
+      insts := insts.push (← `(command| instance $ibs:bracketedBinder* : Decidable (@$rel $args*) :=
+        decidable_of_iff _ ($lawId $ins*)))
   let block (cs : Array (TSyntax `command)) : TermElabM (Array (TSyntax `command)) := do
     if cs.size > 1 then return #[← `(command| mutual $cs* end)] else return cs
   return (← block defs) ++ (← block laws) ++ insts
 
-/-- The binders of a checker's inputs, or why it has none (a type parameter, a dependent type). -/
 partial def namedTelescope {α} (ty : Expr) (names : List Name) (k : Array Expr → TermElabM α)
     (acc : Array Expr := #[]) : TermElabM α := do
   match ← whnf ty with
@@ -293,17 +382,36 @@ partial def namedTelescope {α} (ty : Expr) (names : List Name) (k : Array Expr 
     withLocalDecl n bi d fun x => namedTelescope (b.instantiate1 x) names k (acc.push x)
   | _ => k acc
 
-def inputBinders (key : SpecKey) (argNames : List Name) :
-    TermElabM (Except String (List Name × Array (TSyntax ``Lean.Parser.Term.bracketedBinder))) := do
+/-- A mode's arguments, inputs, outputs with their types, and the inputs' binders; or why it has none
+    (a universe-polymorphic relation, a proposition or type output). -/
+def modeBinders (key : SpecKey) (argNames : List Name) :
+    TermElabM (Except String (List Name × List Name × List (Name × Term) ×
+      Array (TSyntax ``Lean.Parser.Term.bracketedBinder) × List Bool)) := do
   let indInfo ← getConstInfoInduct key.inductiveName
   namedTelescope indInfo.type argNames fun xs => do
     let mut binders := #[]
-    let mut names := []
-    for x in xs do
+    let mut args := []
+    let mut inputs := []
+    let mut outputs := []
+    let mut recs := []
+    for h : i in [:xs.size] do
+      let x := xs[i]
       let ty ← inferType x
       let n ← x.fvarId!.getUserName
-      names := names ++ [n]
+      args := args ++ [n]
       if ty.hasLevelParam then return .error "is universe polymorphic"
+      if key.outputIndices.contains i then
+        if ty.isSort then return .error "produces a type"
+        outputs := outputs ++ [(n, ← PrettyPrinter.delab ty)]
+        continue
+      inputs := inputs ++ [n]
+      let isRec ← match (← whnf ty).getAppFn with
+        | .const c _ => do
+          match (← getEnv).find? c with
+          | some (.inductInfo i) => pure (i.isRec || i.isNested)
+          | _ => pure false
+        | _ => pure false
+      recs := recs ++ [isRec]
       if ty.isSort then
         -- a type parameter, with the equality the checks on its values need
         if ty.isProp then return .error "has a proposition parameter"
@@ -311,53 +419,62 @@ def inputBinders (key : SpecKey) (argNames : List Name) :
         binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| [DecidableEq $(mkIdent n)]))
       else
         binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent n) : $(← PrettyPrinter.delab ty))))
-    return .ok (names, binders)
+    return .ok (args, inputs, outputs, binders, recs)
 
-/-- Derive the total workers of a component's checkers that can have them (`specimen.emitTotal`).
-    `comp` is the component, each key with its worker's name and schedule; `siblings` its call
-    rewriting, as the fuelled workers' code uses it. -/
+/-- Derive the total workers of a component's checkers and enumerators that can have them
+    (`specimen.emitTotal`). `comp` is the component, each key with its worker's name and schedule;
+    `siblings` its call rewriting, as the fuelled workers' code uses it. -/
 def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
     (siblings : List (Name × List Nat × Name × DeriveSort)) : CommandElabM Unit := do
   let report := Lean.Option.get (← getOptions) specimen.reportTotal
   let env ← getEnv
   let say (msg : MessageData) : CommandElabM Unit := do if report then logInfo msg
-  -- the checkers, their calls named by worker as in the fuelled code
   let mut ms : Array Member := #[]
   for (key, w, indSched) in comp do
-    if key.deriveSort != .Checker || indSched.alreadyExists then continue
+    let enum := key.deriveSort == .Enumerator
+    if !(enum || key.deriveSort == .Checker) || indSched.alreadyExists then continue
+    let what := if enum then "enumerator" else "checker"
     let indInfo ← getConstInfoInduct key.inductiveName
     let rewrite (steps : List ScheduleStep) := (rewriteMutualCalls steps siblings).map fun
       | .Check (.Rec _ args) pol => .Check (.Rec w args) pol
+      | .SuchThat vs (.Rec _ args) ps => .SuchThat vs (.Rec w args) ps
       | other => other
-    let byCtor := (indSched.baseSchedules ++ indSched.recSchedules).map fun (c, (st, _)) => (c, rewrite st)
-    let some rules := indInfo.ctors.mapM (fun c => (byCtor.find? (·.1 == c)))
-      | say m!"{key.inductiveName}: no total checker (a constructor has no schedule)"; continue
-    match ← liftTermElabM (inputBinders key indSched.argNames) with
-    | .error why => say m!"{key.inductiveName}: no total checker ({why})"
-    | .ok (inputs, binders) => ms := ms.push { key, worker := w, inputs, binders, rules }
+    let byCtor := (indSched.baseSchedules ++ indSched.recSchedules).map fun (c, (st, sort)) =>
+      let outs := match sort with | .ProducerSchedule _ conc => conc | _ => []
+      ({ ctor := c, steps := rewrite st, outs } : Rule)
+    let some rules := indInfo.ctors.mapM (fun c => (byCtor.find? (·.ctor == c)))
+      | say m!"{key.inductiveName}{key.outputIndices}: no total {what} (a constructor has no schedule)"; continue
+    match ← liftTermElabM (modeBinders key indSched.argNames) with
+    | .error why => say m!"{key.inductiveName}{key.outputIndices}: no total {what} ({why})"
+    | .ok (args, inputs, outputs, binders, recInputs) =>
+      ms := ms.push { key, worker := w, enum, args, inputs, outputs, binders, recInputs, rules }
   -- drop those with an unsupported step, and those that call them, to a fixpoint
   let mut changed := true
   while changed do
     changed := false
-    let block := ms.toList.map (·.worker)
+    let block := ms.toList.map fun m => (m.worker, m.enum)
     for m in ms do
-      let why := m.rules.findSome? fun (_, st) => st.findSome? (unsupported block)
+      let why := m.rules.findSome? fun r => r.steps.findSome? (unsupported block)
       if let some why := why then
-        say m!"{m.key.inductiveName}: no total checker ({why})"
+        say m!"{m.key.inductiveName}{m.key.outputIndices}: no total {if m.enum then "enumerator" else "checker"} ({why})"
         ms := ms.filter (·.worker != m.worker)
         changed := true
         break
   if ms.isEmpty then return
-  let names := ms.toList.map (·.key.inductiveName)
+  let names := ms.toList.map fun m => m!"{m.key.inductiveName}{m.key.outputIndices}"
   let certs := structuralCerts env ms
   -- each certificate as a structural recursion, then each as a well-founded one on `sizeOf`
   let candidates : List (Option (Array Nat) × Bool) := match certs with
     | none => [(none, false)]
-    | some cs => cs.map (some ·, false) ++ cs.map (some ·, true)
+    | some cs =>
+      -- structural only on inputs of recursive types (the others have no `brecOn`)
+      let structural := cs.filter fun c => (List.range ms.size).all fun f => ms[f]!.recInputs.getD c[f]! false
+      structural.map (some ·, false) ++ cs.map (some ·, true)
   if candidates.isEmpty then
-    say m!"{names}: no total checker (no input decreases on every call)"
+    say m!"{names}: no total workers (no input decreases on every call)"
     return
   let saved ← get
+  let errors (s : Command.State) := (s.messages.toList.filter (·.severity == .error)).length
   let mut why : Array String := #[]
   for (cert, wf) in candidates do
     let cmds ← liftTermElabM (blockCmds env ms cert wf)
@@ -366,21 +483,23 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
         try elabCommand c catch e => logError e.toMessageData
     let env' ← getEnv
     let ns ← getCurrNamespace
-    let ok := !(← get).messages.hasErrors && ms.all fun m =>
-      env'.contains (ns ++ lawName m.worker) || env'.contains (lawName m.worker)
+    let ok := errors (← get) == errors saved && ms.all fun m =>
+      env'.contains (ns ++ lawName m.worker m.enum) || env'.contains (lawName m.worker m.enum)
     if ok then
       let how := match cert with
         | some c => m!"{if wf then "well-founded, sizeOf" else "structural"} on {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!}"
         | none => m!"not recursive"
-      say m!"{names}: total checkers ({how})"
+      say m!"{names}: total ({how})"
       return
     if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
       for c in cmds do
         let pp ← liftCoreM <| PrettyPrinter.ppCommand c
         IO.eprintln pp.pretty
-    let errs := (← get).messages.toList.filter (·.severity == .error)
+    let errs := ((← get).messages.toList.filter (·.severity == .error)).drop (errors saved)
+    if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+      for e in errs do IO.eprintln s!"ERROR {e.pos}: {← e.data.toString}"
     why := why ++ (← (errs.take 3).mapM (·.data.toString)).toArray
     set saved
-  say m!"{names}: no total checker (Lean rejected every candidate: {("; ".intercalate why.toList).take 600})"
+  say m!"{names}: no total workers (Lean rejected every candidate: {("; ".intercalate why.toList).take 600})"
 
 end Specimen.DeriveTotal

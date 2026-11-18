@@ -1,0 +1,20 @@
+/-!
+# Total searches
+
+`EnumAny α P` is an exact search of the values satisfying `P`: `any k` says whether one of them is
+accepted by `k`. Derived for enumerators that have a total worker (`specimen.emitTotal`), it is what
+their callers, and the checkers that search with them, use; unlike a size-bounded enumeration, its
+`false` means no value satisfying `P` is accepted.
+-/
+
+namespace Specimen
+
+class EnumAny (α : Type) (P : α → Prop) where
+  any : (α → Bool) → Bool
+  any_iff : ∀ k, any k = true ↔ ∃ x, P x ∧ k x = true
+
+/-- Whether some value satisfies `P`. -/
+instance {α} {P : α → Prop} [EnumAny α P] : Decidable (∃ x, P x) :=
+  decidable_of_iff (EnumAny.any (P := P) (fun _ => true)) (by simp [EnumAny.any_iff])
+
+end Specimen

@@ -91,6 +91,26 @@ derive_mutual checker (fun α x l => @Mem α x l)
 
 #guard decide (Mem 3 [1, 2, 3]) && !decide (Mem "d" ["a", "b"])
 
+/-! An enumerator: a lookup through the wrapper, its output the value found. -/
+inductive Lookup : Nat → KV → Nat → Prop where
+  | here (k v : Nat) (rest : List (Nat × Nat)) : Lookup k ⟨(k, v) :: rest⟩ v
+  | there (k k' v v' : Nat) (rest : List (Nat × Nat)) :
+      Lookup k ⟨rest⟩ v → Lookup k ⟨(k', v') :: rest⟩ v
+
+derive_mutual enumerator (fun k m => ∃ v, Lookup k m v)
+
+#guard decide (∃ v, Lookup 2 ⟨[(1, 5), (2, 7)]⟩ v) && !decide (∃ v, Lookup 3 ⟨[(1, 5), (2, 7)]⟩ v)
+
+/-! A checker that searches with it. -/
+inductive PosAt : Nat → KV → Prop where
+  | mk (k v : Nat) (m : KV) : Lookup k m v → 0 < v → PosAt k m
+
+derive_mutual checker (fun k m => PosAt k m)
+
+#guard decide (PosAt 2 ⟨[(1, 0), (2, 7)]⟩) && !decide (PosAt 1 ⟨[(1, 0), (2, 7)]⟩)
+-- a later binding of the key: the search must go past the first
+#guard decide (PosAt 1 ⟨[(1, 0), (1, 3)]⟩)
+
 /-! Fallback: a premise with a variable the conclusion does not determine. -/
 inductive IsSquare : Nat → Prop where
   | mk (k : Nat) : IsSquare (k * k)
@@ -104,8 +124,9 @@ open Lean Elab Command in
 run_cmd do
   let env ← getEnv
   let laws := env.constants.toList.filterMap fun (n, _) =>
-    if n.getPrefix.getPrefix == `Suite.TotalBasic && n.getString! == "dec_iff" then some n else none
-  unless laws.length == 8 do throwError "expected 8 laws, got {laws}"
+    if n.getPrefix.getPrefix == `Suite.TotalBasic && (n.getString! == "dec_iff" || n.getString! == "any_iff")
+    then some n else none
+  unless laws.length == 10 do throwError "expected 10 laws, got {laws}"
   for n in laws do
     let axs ← Lean.collectAxioms n
     unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do
