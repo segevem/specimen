@@ -168,6 +168,26 @@ derive_mutual checker (fun α x l => @MemU α x l)
 
 #guard decide (MemU 3 [1, 2, 3])
 
+/-! A value drawn from a finite type: all of them searched (`AllValues`, derived). -/
+inductive Color where
+  | red | green | blue
+  deriving DecidableEq
+
+inductive Px where
+  | mk (lit : Bool) (c : Color)
+  | none
+  deriving DecidableEq
+
+deriving instance Basalt.ArbitrarySized for Color
+deriving instance Basalt.ArbitrarySized for Px
+
+inductive NotRed : Px → Prop where
+  | mk (b : Bool) (c : Color) : c ≠ .red → NotRed (.mk b c)
+
+derive_mutual enumerator (∃ p, NotRed p)
+
+#guard decide (∃ p, NotRed p)
+
 /-! Fallback: a premise with a variable the conclusion does not determine. -/
 inductive IsSquare : Nat → Prop where
   | mk (k : Nat) : IsSquare (k * k)
@@ -183,7 +203,7 @@ run_cmd do
   let laws := env.constants.toList.filterMap fun (n, _) =>
     if n.getPrefix.getPrefix == `Suite.TotalBasic && (n.getString! == "dec_iff" || n.getString! == "any_iff")
     then some n else none
-  unless laws.length == 17 do throwError "expected 17 laws, got {laws}"
+  unless laws.length == 18 do throwError "expected 18 laws, got {laws}"
   for n in laws do
     let axs ← Lean.collectAxioms n
     unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do

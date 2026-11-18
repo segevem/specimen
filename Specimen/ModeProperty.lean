@@ -180,6 +180,29 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
         if let some n := sched.argNames[i]? then out := out ++ [n]
     return out
 
+/-- `isFiniteType`'s answers, by type: a fact of the type's declaration, so never stale. -/
+initialize finiteTypeCache : IO.Ref (Std.HashMap Name Bool) ← IO.mkRef {}
+
+/-- Whether the type `n` (applied to nothing) is finite: `Bool`, or a non-recursive inductive with no
+    parameters or indices whose constructors' fields all have finite types (`BoolType`, `ExtType`). Its
+    values are then listed (`AllValues`), and a value drawn from it is a finite search. -/
+partial def isFiniteType (n : Name) (visiting : List Name := []) : MetaM Bool := do
+  if n == ``Bool then return true
+  if let some b := (← finiteTypeCache.get)[n]? then return b
+  if visiting.contains n then return false
+  let r ← do
+    let some (.inductInfo ii) := (← getEnv).find? n | pure false
+    if ii.numParams != 0 || ii.numIndices != 0 || ii.isRec || !ii.levelParams.isEmpty then pure false else
+    ii.ctors.allM fun c => do
+      let ci ← getConstInfoCtor c
+      forallTelescopeReducing ci.type fun xs _ => xs.allM fun x => do
+        let ty ← whnf (← inferType x)
+        match ty with
+        | .const m [] => isFiniteType m (n :: visiting)
+        | _ => pure false
+  finiteTypeCache.modify (·.insert n r)
+  return r
+
 /-- Finiteness's value: whether a mode's searches are finite. -/
 structure SearchFinite where
   finite : Bool
@@ -200,6 +223,8 @@ def finiteness : ModeProperty SearchFinite where
     if k.deriveSort == .Enumerator then return ⟨← hasTotalInstance k⟩ else return ⟨true⟩
   failed := ⟨false⟩
   step dep st := match st with
+    -- a value drawn from a finite type: all of them searched
+    | .Unconstrained _ (.NonRec (n, [])) _ => return ⟨← isFiniteType n⟩
     | .Unconstrained .. => pure ⟨false⟩
     | .SuchThat _ (.NonRec _) _ | .Check (.NonRec _) _ =>
       return ⟨← (ModeProperty.stepDeps st).allM fun k => return (← dep k).finite⟩

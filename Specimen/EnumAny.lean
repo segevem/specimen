@@ -19,6 +19,25 @@ class EnumAny (α : Type u) (P : α → Prop) where
 instance {α : Type u} {P : α → Prop} [EnumAny α P] : Decidable (∃ x, P x) :=
   decidable_of_iff (EnumAny.any (P := P) (fun _ => true)) (by simp [EnumAny.any_iff])
 
+/-- A witness found: the search accepts. -/
+theorem EnumAny.any_of {α : Type u} {P : α → Prop} [EnumAny α P] {k : α → Bool} (x : α) (hx : P x)
+    (h : k x = true) : EnumAny.any (P := P) k = true :=
+  (EnumAny.any_iff k).mpr ⟨x, hx, h⟩
+
+/-- Every value of a finite type, listed. -/
+class AllValues (α : Type u) where
+  all : List α
+  complete : ∀ x, x ∈ all
+
+/-- A value of a finite type, drawn: all of them searched. -/
+instance {α : Type u} [AllValues α] : EnumAny α (fun _ => True) where
+  any k := AllValues.all.any k
+  any_iff k := by
+    simp only [List.any_eq_true, true_and]
+    exact ⟨fun ⟨x, _, h⟩ => ⟨x, h⟩, fun ⟨x, h⟩ => ⟨x, AllValues.complete x, h⟩⟩
+
+instance : AllValues Bool := ⟨[false, true], fun b => by cases b <;> simp⟩
+
 /-- An equation's one solution: `x = e` searched for `x`. -/
 instance {α : Type u} (e : α) : EnumAny α (fun x => x = e) where
   any k := k e

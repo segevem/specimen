@@ -3,6 +3,7 @@ import Specimen.Schedules
 import Specimen.Debug
 import Specimen.EnumAny
 import Specimen.SizeChange
+import Specimen.ModeProperty
 import Lean.Elab.Command
 
 /-!
@@ -74,7 +75,7 @@ structure Member where
 
 /-- Why `step` keeps its worker fuelled, if it does. `block` is the workers that may get total ones,
     each with whether it is an enumerator. -/
-def unsupported (block : List (Name × Bool)) : ScheduleStep → Option String
+def unsupported (block : List (Name × Bool)) (finite : List Name := []) : ScheduleStep → Option String
   | .Match .. | .Check (.NonRec _) _ => none
   | .Check (.Rec f _) true | .Check (.MutRec f _) true =>
     if block.contains (f, false) then none else some s!"calls {f}, which has no total worker"
@@ -85,6 +86,8 @@ def unsupported (block : List (Name × Bool)) : ScheduleStep → Option String
     if vs.all fun (v, _) => args.any fun | .Unknown u => u == v | _ => false then none
     else some s!"chooses {vs.map (·.1)} inside an argument"
   | .SuchThat vs _ _ => some s!"chooses {vs.map (·.1)}"
+  | .Unconstrained v (.NonRec (n, [])) _ =>
+    if finite.contains n then none else some s!"chooses {v}"
   | .Unconstrained v .. => some s!"chooses {v}"
 
 open SizeChange in
@@ -340,6 +343,10 @@ def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (steps : List Sche
       | .SuchThat vs (.Rec f args) _ | .SuchThat vs (.MutRec f args) _ => do
         let as ← args.toArray.mapM ctorTerm
         `($(mkIdent (totalName f true)) $as* $(← lams vs body))
+      | .Unconstrained v (.NonRec hyp) _ => do
+        -- a value of a finite type: all of them searched (`AllValues`)
+        let ty ← hypTerm hyp
+        `(@Specimen.EnumAny.any $ty (fun (_ : $ty) => True) _ (fun ($(mkIdent v) : $ty) => $body))
       | .SuchThat [v] (.NonRec hyp) _ => do
         `(@Specimen.EnumAny.any _ $(← lams [v] (← hypTerm hyp)) _ $(← lams [v] body))
       | .SuchThat vs (.NonRec hyp) _ => do
@@ -410,7 +417,10 @@ def fwdScript (arity : Name → Nat) (enum : Bool) (ctor : Name) (steps : List S
         ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, h⟩ := h))
       ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := h))
       ts := ts.push (← `(tactic| try dsimp only at h))
-    | .Unconstrained .. => throwError "DeriveTotal: unsupported step"
+    | .Unconstrained v _ _ =>
+      ts := ts.push (← `(tactic| replace h := (Specimen.EnumAny.any_iff _).mp h))
+      ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, -, h⟩ := h))
+      ts := ts.push (← `(tactic| try dsimp only at h))
   ts := ts.push (← `(tactic| subst_vars))
   if enum then
     let holes ← outs.toArray.mapM fun _ => `(_)
@@ -448,13 +458,17 @@ def bwdScript (arity : Name → Nat) (enum : Bool) (steps : List ScheduleStep) :
       else
         ts := ts.push (← `(tactic| refine ⟨$[$holes],*, by assumption, ?_⟩))
       ts := ts.push (← `(tactic| try dsimp only))
-    | .Unconstrained .. => throwError "DeriveTotal: unsupported step"
+    | .Unconstrained v _ _ =>
+      -- the witness: the constructor's field for it, named as the schedule names it
+      ts := ts.push (← `(tactic| refine Specimen.EnumAny.any_of $(mkIdent v) trivial ?_))
+      ts := ts.push (← `(tactic| try dsimp only))
   ts := ts.push (← `(tactic| try dsimp only))
   if enum then
     ts := ts.push (← `(tactic| exact hk))
   else
     ts := ts.push (← `(tactic| rfl))
-  let gs ← ts.mapM fun t => `(tactic| all_goals $t:tactic)
+  -- (each step on the goals it applies to: an open witness of a drawn value is one it does not)
+  let gs ← ts.mapM fun t => `(tactic| first | done | any_goals $t:tactic)
   `(tactic| ($[$gs]*))
 
 /-- The `i`th of `n` left-nested disjuncts (`((d₀ ∨ d₁) ∨ d₂) …`), as a term with a hole. -/
@@ -628,7 +642,19 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
     let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
     for h : i in [:ctors.size] do
       let t ← bwdTrees arity m.enum trees i
-      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(mkIdent ctors[i]) .. => by
+      -- the constructor's fields, those a rule draws named as its schedule names them (the binder's
+      -- name, renamed apart as `_rN`), so that the drawn value's witness is the field
+      let draws := (items[i]?.map (·.2.1)).getD [] |>.filterMap fun
+        | .Unconstrained v _ _ => some v
+        | _ => none
+      let ci ← getConstInfoCtor ctors[i]
+      let pats ← forallTelescopeReducing ci.type fun xs _ => xs.toList.zipIdx.mapM fun (x, j) => do
+        if j < ci.numParams then return ← `(_)
+        let n ← x.fvarId!.getUserName
+        match draws.find? (·.toString == (n.appendAfter s!"_r{i}").toString) with
+        | some v => `($(mkIdent v):ident)
+        | none => `(_)
+      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | @$(mkIdent ctors[i]) $(pats.toArray)* => by
         set_option simprocs false in
         (rw [$eqDef:ident]
          $t:tactic)))
@@ -758,6 +784,33 @@ def modeBinders (key : SpecKey) (argNames : List Name) :
         binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent n) : $(← PrettyPrinter.delab ty))))
     return .ok (args, inputs, outputs, binders, recs, types)
 
+/-- An `AllValues` instance for the finite type `n` (`Specimen.isFiniteType`), after those of its
+    fields' types, unless it has one: each constructor applied to every value of its fields. -/
+partial def allValuesCmds (n : Name) (seen : List Name := []) :
+    TermElabM (Array (TSyntax `command)) := do
+  if n == ``Bool || seen.contains n then return #[]
+  if (← Meta.synthInstance? (← mkAppM ``Specimen.AllValues #[.const n []])).isSome then return #[]
+  let some (.inductInfo ii) := (← getEnv).find? n | return #[]
+  let mut cmds : Array (TSyntax `command) := #[]
+  let mut parts : Array Term := #[]
+  for c in ii.ctors do
+    let ci ← getConstInfoCtor c
+    let fields ← forallTelescopeReducing ci.type fun xs _ => xs.toList.mapM fun x => do
+      match ← whnf (← inferType x) with
+      | .const m [] => pure m
+      | _ => throwError "DeriveTotal: {n} is not finite"
+    for m in fields do cmds := cmds ++ (← allValuesCmds m (n :: seen))
+    let vars := fields.zipIdx.map fun (_, i) => mkIdent (Name.mkSimple s!"a{i}")
+    let mut t : Term ← `([$(mkIdent c) $(vars.toArray)*])
+    for (m, i) in fields.zipIdx.reverse do
+      t ← `((Specimen.AllValues.all (α := $(mkIdent m))).flatMap fun $(mkIdent (Name.mkSimple s!"a{i}")):ident => $t)
+    parts := parts.push t
+  let mut all : Term ← `([])
+  for p in parts.reverse do all ← `($p ++ $all)
+  cmds := cmds.push (← `(command| instance : Specimen.AllValues $(mkIdent n) :=
+    ⟨$all, fun x => by cases x <;> simp [Specimen.AllValues.complete]⟩))
+  return cmds
+
 /-- Derive the total workers of a component's checkers and enumerators that can have them
     (`specimen.emitTotal`). `comp` is the component, each key with its worker's name and schedule;
     `siblings` its call rewriting, as the fuelled workers' code uses it. -/
@@ -788,13 +841,23 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
     | .error why => say m!"{key.inductiveName}{key.outputIndices}: no total {what} ({why})"
     | .ok (args, inputs, outputs, binders, recInputs, types) =>
       ms := ms.push { key, worker := w, enum, args, inputs, outputs, binders, recInputs, types, rules }
+  -- the finite types values are drawn from, with their `AllValues` instances derived
+  let mut finite : List Name := []
+  for m in ms do
+    for r in m.rules do
+      for st in r.steps do
+        if let .Unconstrained _ (.NonRec (n, [])) _ := st then
+          if !finite.contains n && (← liftTermElabM (Specimen.isFiniteType n)) then
+            finite := n :: finite
+            for c in ← liftTermElabM (allValuesCmds n) do
+              try elabCommand c catch e => logError e.toMessageData
   -- drop those with an unsupported step, and those that call them, to a fixpoint
   let mut changed := true
   while changed do
     changed := false
     let block := ms.toList.map fun m => (m.worker, m.enum)
     for m in ms do
-      let why := m.rules.findSome? fun r => (r.steps.findSome? (unsupported block)).map
+      let why := m.rules.findSome? fun r => (r.steps.findSome? (unsupported block finite)).map
         (s!"{r.ctor.componentsRev.head!}: " ++ ·)
       if let some why := why then
         say m!"{m.key.inductiveName}{m.key.outputIndices}: no total {if m.enum then "enumerator" else "checker"} ({why})"
