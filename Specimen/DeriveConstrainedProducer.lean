@@ -1947,6 +1947,12 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
       ctorStats := ctorStats
     }
     memo.modify (·.insert key (.done indSched))
+    -- (`specimen.emitTotal`: its finiteness, from its dependencies', for the scorer to read)
+    if Lean.Option.get (← getOptions) specimen.emitTotal &&
+        (key.deriveSort == .Checker || key.deriveSort == .Enumerator) then
+      let m ← memo.get
+      let v ← Specimen.finiteness.ofEntry (Specimen.finiteness.read m) key (some (.done indSched))
+      Specimen.finiteness.store memo key v
     return score
   catch e =>
     let msg ← e.toMessageData.toString
@@ -2442,7 +2448,7 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
   for key in ← liftTermElabM (totalDepKeys comp) do
     if (← seen.get).contains key then continue
     seen.modify (·.insert key)
-    if ← liftTermElabM (Scoring.hasTotalInstance key) then continue
+    if ← liftTermElabM (Specimen.hasTotalInstance key) then continue
     let memo ← IO.mkRef ({} : Std.HashMap SpecKey MemoEntry)
     let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
     let memoV ← memo.get
@@ -3020,6 +3026,32 @@ def elabDeriveMutual : CommandElab := fun stx => do
           logInfo m!"specimen.cycleFixpoint: round {round + 1}: {keys.length} re-derived, \
             {changed.size} changed{if changed.isEmpty then "" else s!": {changed.toList.map fun k => s!"{k.inductiveName}{k.outputIndices}"}"}"
           if changed.isEmpty then break
+        -- `specimen.emitTotal`: finiteness over the whole memo (a greatest fixpoint in each cycle),
+        -- then the searches of the modes that use a mode found infinite re-run, seeing it, until
+        -- none is found: a mode is infinite only when none of its candidates is finite.
+        if Lean.Option.get (← getOptions) specimen.emitTotal then
+          for round in [:16] do
+            let m ← memo.get
+            let keys := m.toList.filterMap fun (k, e) => match e with
+              | MemoEntry.done s => if !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
+                then some k else none
+              | _ => none
+            let changed ← liftTermElabM <| Specimen.finiteness.solve memo keys
+            let m ← memo.get
+            let infinite := changed.filter fun k => match m[k]? with
+              | some (MemoEntry.done s) => !((Specimen.finiteness.stored s).getD ⟨true⟩).finite
+              | _ => false
+            let dependents := keys.filter fun k => !infinite.contains k && match m[k]? with
+              | some (MemoEntry.done s) => (s.baseSchedules ++ s.recSchedules).any fun (_, (steps, _)) =>
+                  steps.any fun st => (Specimen.ModeProperty.stepDeps st).any infinite.contains
+              | _ => false
+            if Lean.Option.get (← getOptions) specimen.reportTotal then
+              logInfo m!"specimen.emitTotal: finiteness round {round + 1}: {infinite.length} found infinite, \
+                {dependents.length} re-derived"
+            if infinite.isEmpty || dependents.isEmpty then break
+            for k in dependents do
+              memo.modify (·.erase k)
+              let _ ← liftTermElabM <| deriveBestInductiveSchedule k memo
         let tSearch ← IO.monoMsNow
         -- DFS from roots to find actually-used deps
         let finalMemo ← memo.get

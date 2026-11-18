@@ -2,6 +2,7 @@ import Specimen.Schedules
 import Specimen.Debug
 import Specimen.SizeChange
 import Specimen.EnumAny
+import Specimen.ModeProperty
 import Lean
 
 /-!
@@ -1621,120 +1622,13 @@ private def classifyLocality (key : SpecKey) (src : Source) : CallLocality :=
     if indName == key.inductiveName then .SameIndExt
     else .External
 
-/-- Whether `key` has a total instance: `Decidable` for a checker, `Specimen.EnumAny` for an
-    enumerator of one output, at any arguments. -/
-def hasTotalInstance (key : SpecKey) : MetaM Bool := do
-  -- (the open arguments, opaque one depth down: an instance for all arguments is found, and none
-  -- is chosen by assigning them)
-  -- (`EnumAny ty p` built by hand: its universe unified with `ty`'s, which `mkAppM` will not leave open)
-  let enumAny (ty p : Expr) : MetaM Expr := do
-    let v ← mkFreshLevelMVar
-    unless ← isDefEq (← inferType ty) (mkSort (.succ v)) do throwError "not a type"
-    return mkApp2 (.const ``Specimen.EnumAny [v]) ty p
-  let synthOpaque (ty : Expr) : MetaM Bool := do
-    let ty ← instantiateMVars ty
-    Meta.withNewMCtxDepth do return (← Meta.synthInstance? ty).isSome
-  try
-    Meta.withNewMCtxDepth do
-      let info ← getConstInfo key.inductiveName
-      let lvls ← info.levelParams.mapM fun _ => mkFreshLevelMVar
-      let mut t : Expr := .const key.inductiveName lvls
-      let arity := (← getComponentsOfArrowType info.type).size - 1
-      let mut args : Array Expr := #[]
-      for _ in List.range arity do
-        let mv ← Meta.mkFreshExprMVar (some (← inferType t).bindingDomain!)
-        args := args.push mv
-        t := .app t mv
-      match key.deriveSort, key.outputIndices with
-      | .Checker, [] => return (← synthOpaque (← mkAppM ``Decidable #[t]))
-      | .Enumerator, is@(_ :: _ :: _) =>
-        -- a tuple of the outputs, right-nested in the order of the arguments
-        let tys ← is.toArray.mapM fun i => inferType args[i]!
-        let mut ty := tys.back!
-        for t' in tys.pop.reverse do ty ← mkAppM ``Prod #[t', ty]
-        let p ← Meta.withLocalDeclD `p ty fun p => do
-          let mut a := args
-          let mut rest := p
-          for h : k in [:is.length] do
-            let v ← if k + 1 < is.length then mkAppM ``Prod.fst #[rest] else pure rest
-            a := a.set! is[k]! v
-            if k + 1 < is.length then rest ← mkAppM ``Prod.snd #[rest]
-          Meta.mkLambdaFVars #[p] (mkAppN (.const key.inductiveName lvls) a)
-        return (← synthOpaque (← enumAny ty p))
-      | .Enumerator, [i] =>
-        let ty ← inferType args[i]!
-        let p ← Meta.withLocalDeclD `x ty fun x => do
-          let app := mkAppN (.const key.inductiveName lvls)
-            (args.set! i x)
-          Meta.mkLambdaFVars #[x] app
-        return (← synthOpaque (← enumAny ty p))
-      | _, _ => return false
-  catch _ => return false
-
-/-- A mode's inputs that are type parameters (not parts of a value), for the size-change analysis. -/
-def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
-  let some (.inductInfo ii) := (← getEnv).find? sched.key.inductiveName | return []
-  forallTelescopeReducing ii.type fun xs _ => do
-    let mut out := []
-    for h : i in [:xs.size] do
-      if (← inferType xs[i]).isSort then
-        if let some n := sched.argNames[i]? then out := out ++ [n]
-    return out
-
-/-- `unboundedDep`'s answers for derived modes, by the derivation they come from (its key, and when it
-    was derived, which a re-derivation changes). -/
-initialize unboundedCache : IO.Ref (Std.HashMap (SpecKey × Nat) Bool) ← IO.mkRef {}
-
 /-- Whether a step searches or checks a mode no finite search covers (`BudgetAwareScore.unbounded`):
-    its own score says so, or its recursion on itself does not terminate by size change on its
-    inputs (`SizeChange.selfTerminates`, the analysis behind the total workers), or it is a search
-    with an instance of its own that is not total. A mode not derived yet, or in progress, counts as
-    bounded, so the score is a bound. -/
-partial def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey)
-    (fuel : Nat := 6) : MetaM Bool := do
+    its finiteness (`Specimen.finiteness`), stored on its memo entry by the deriver. A mode not
+    derived yet, or in progress, counts as finite, so the score is a bound. -/
+def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) :
+    MetaM Bool := do
   let _ := depUnbounded
-  -- a proposition that is not a relation (`a < b`): checked, it is decided; searched (for `a` and
-  -- `b`), it is bounded only by a total instance
-  unless ← isInductive depKey.inductiveName do
-    return depKey.deriveSort == .Enumerator && !(← hasTotalInstance depKey)
-  let provisional ← (recordMemoRead memo depKey : IO Bool)
-  match memo[depKey]? with
-  | some (.done s) =>
-    -- an instance of its own: a check is a finite computation; a search, only if it is total
-    if s.alreadyExists then
-      return depKey.deriveSort == .Enumerator && !(← hasTotalInstance depKey)
-    -- Read off the schedules, not the score: a total worker needs every constructor finite, while a
-    -- score keeps, per leaf of the input patterns, the best constructor covering it. Within a cycle,
-    -- only a member's own causes are read, not what the cycle propagates (a greatest fixpoint: two
-    -- members would otherwise keep each other unbounded).
-    let ck := (depKey, s.derivationTimeUs + 1000003 * (s.baseSchedules.length + s.recSchedules.length))
-    if !provisional then
-      if let some b := (← unboundedCache.get)[ck]? then return b
-    if fuel == 0 then return false
-    let mut bad := false
-    for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
-      if bad then break
-      for st in steps do
-        let k? : Option SpecKey := match st with
-          | .SuchThat outs (.NonRec (r, args)) _ =>
-            let is := outs.filterMap fun (n, _) =>
-              args.findIdx? fun a => match a with | .Unknown v => v == n | _ => false
-            some { inductiveName := r, outputIndices := is, deriveSort := .Enumerator }
-          | .Check (.NonRec (r, _)) _ => some { inductiveName := r, outputIndices := [], deriveSort := .Checker }
-          | _ => none
-        match st, k? with
-        | .Unconstrained .., _ => bad := true; break
-        | _, some k =>
-          if k == depKey then continue
-          if provisional && (← (recordMemoRead memo k : IO Bool)) then continue
-          if ← unboundedDep depUnbounded memo k (fuel - 1) then bad := true; break
-        | _, _ => pure ()
-    if !bad then
-      bad := !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
-    if !provisional then unboundedCache.modify (·.insert ck bad)
-    return bad
-  | some (.failed _) => return true
-  | _ => return false
+  return !(← Specimen.finiteness.read memo depKey).finite
 
 /-- A step's count for `BudgetAwareScore.unbounded`, under `specimen.emitTotal` in a checker or
     enumerator (`0` otherwise). `depUnbounded` reads the count off a dependency's score, whatever
