@@ -719,7 +719,7 @@ partial def namedTelescope {α} (ty : Expr) (names : List Name) (k : Array Expr 
   | _ => k acc
 
 /-- A mode's arguments, inputs, outputs with their types, and the inputs' binders; or why it has none
-    (a universe-polymorphic relation, a proposition or type output). -/
+    (a proposition or type output). -/
 def modeBinders (key : SpecKey) (argNames : List Name) :
     TermElabM (Except String (List Name × List Name × List (Name × Term) ×
       Array (TSyntax ``Lean.Parser.Term.bracketedBinder) × List Bool × List Name)) := do
@@ -736,7 +736,6 @@ def modeBinders (key : SpecKey) (argNames : List Name) :
       let ty ← inferType x
       let n ← x.fvarId!.getUserName
       args := args ++ [n]
-      if ty.hasLevelParam then return .error "is universe polymorphic"
       if key.outputIndices.contains i then
         if ty.isSort then return .error "produces a type"
         outputs := outputs ++ [(n, ← PrettyPrinter.delab ty)]
@@ -831,7 +830,10 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
   let mut why : Array String := #[]
   for cert in candidates do
     let cmds ← liftTermElabM (blockCmds env ms cert)
-    withScope (fun sc => { sc with opts := sc.opts.setBool `Elab.async false }) do
+    -- (`autoImplicit`: a universe-polymorphic relation's levels bind as the binders mention them)
+    let opts (o : Options) : Options :=
+      ((o.setBool `Elab.async false).setBool `autoImplicit true).setBool `relaxedAutoImplicit true
+    withScope (fun sc => { sc with opts := opts sc.opts }) do
       for c in cmds do
         try elabCommand c catch e => logError e.toMessageData
     let env' ← getEnv

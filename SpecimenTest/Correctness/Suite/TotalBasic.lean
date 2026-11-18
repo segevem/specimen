@@ -159,6 +159,15 @@ derive_mutual checker (fun a b => Lex2 a b)
 
 #guard decide (Lex2 [1, 2] [3])
 
+/-! A universe-polymorphic relation. -/
+inductive MemU {α : Type u} : α → List α → Prop where
+  | head (x : α) (xs : List α) : MemU x (x :: xs)
+  | tail (x y : α) (xs : List α) : MemU x xs → MemU x (y :: xs)
+
+derive_mutual checker (fun α x l => @MemU α x l)
+
+#guard decide (MemU 3 [1, 2, 3])
+
 /-! Fallback: a premise with a variable the conclusion does not determine. -/
 inductive IsSquare : Nat → Prop where
   | mk (k : Nat) : IsSquare (k * k)
@@ -174,7 +183,7 @@ run_cmd do
   let laws := env.constants.toList.filterMap fun (n, _) =>
     if n.getPrefix.getPrefix == `Suite.TotalBasic && (n.getString! == "dec_iff" || n.getString! == "any_iff")
     then some n else none
-  unless laws.length == 16 do throwError "expected 16 laws, got {laws}"
+  unless laws.length == 17 do throwError "expected 17 laws, got {laws}"
   for n in laws do
     let axs ← Lean.collectAxioms n
     unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do
