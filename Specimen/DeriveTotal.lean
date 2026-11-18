@@ -1346,6 +1346,8 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
   for cert in candidates do
     let blk ← liftTermElabM (blockCmds env ms cert sums)
     let cmds := blk.pre ++ blk.mprs ++ blk.post
+    -- (the commands elaborated: without the structural (←) laws when the recursor's were used)
+    let shown (byRec : Bool) := if byRec then blk.pre ++ blk.post else cmds
     -- (`autoImplicit`: a universe-polymorphic relation's levels bind as the binders mention them)
     let opts (o : Options) : Options :=
       ((o.setBool `Elab.async false).setBool `autoImplicit true).setBool `relaxedAutoImplicit true
@@ -1360,6 +1362,7 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
       k
       if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome && ms.size > 1 then
         IO.eprintln s!"=== TIME {ms.size} members, {certString ms cert}: {tag} {(← IO.monoMsNow) - tc} ms"
+    let usedRec ← IO.mkRef false
     withScope (fun sc => { sc with opts := opts sc.opts }) do
       for c in blk.pre do
         timed "command" do try elabCommand c catch e => logError e.toMessageData
@@ -1383,6 +1386,7 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
               IO.eprintln s!"=== RECURSOR FAILED: {(← e.toMessageData.toString).take 600}"
             set s
       let byRec ← byRec.get
+      usedRec.set byRec
       unless byRec do
         for c in blk.mprs do
           timed "command" do try elabCommand c catch e => logError e.toMessageData
@@ -1399,14 +1403,16 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
       env'.contains (ns ++ lawName m.worker m.enum) || env'.contains (lawName m.worker m.enum)
     if ok then
       if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
-        IO.eprintln s!"=== ACCEPTED {ms.toList.map (·.key.inductiveName)}"
-        for c in cmds do
-          IO.eprintln (← liftCoreM <| PrettyPrinter.ppCommand c).pretty
+        IO.eprintln s!"=== ACCEPTED {ms.toList.map (·.key.inductiveName)} {certString ms cert}"
+        -- (the commands' text only on request: printing a big block costs more than proving it)
+        if (← IO.getEnv "SPECIMEN_TOTAL_DUMP") == some "full" then
+          for c in shown (← usedRec.get) do
+            IO.eprintln (← liftCoreM <| PrettyPrinter.ppCommand c).pretty
       say m!"{names}: total ({certString ms cert})"
       return
     if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
-      IO.eprintln s!"=== REJECTED {ms.toList.map (·.key.inductiveName)}"
-      for c in cmds do
+      IO.eprintln s!"=== REJECTED {ms.toList.map (·.key.inductiveName)} {certString ms cert}"
+      for c in shown (← usedRec.get) do
         let pp ← liftCoreM <| PrettyPrinter.ppCommand c
         IO.eprintln pp.pretty
     let errs := ((← get).messages.toList.filter (·.severity == .error)).drop (errors saved)
