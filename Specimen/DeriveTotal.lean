@@ -968,7 +968,8 @@ def mprByRec (rd : Array RecMpr) (base : Name) : TermElabM Bool := do
           let nAll := nFields + nIH
           let mut fieldNames : Array (Option Name) := Array.replicate nFields none
           for m in members do
-            for (n, fi) in (m.cases[ci]?.map (·.names)).getD [] |>.zipIdx do
+            -- (the cases' names cover the constructor's parameters too; the minor binds the fields)
+            for (n, fi) in ((m.cases[ci]?.map (·.names)).getD [] |>.drop ctor.numParams).zipIdx do
               if let some v := n then fieldNames := fieldNames.set! fi (some v)
           let mut intros : Array Term := #[]
           for n in fieldNames do
@@ -1285,7 +1286,11 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
           try
             let ok ← liftTermElabM (mprByRec blk.recs (ms[0]!.worker ++ `total))
             -- (an error logged, not thrown: the structural laws instead)
-            if ok && errors (← get) == errors s then byRec.set true else set s
+            if ok && errors (← get) == errors s then byRec.set true else
+              if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+                for e in ((← get).messages.toList.filter (·.severity == .error)).drop (errors s) |>.take 4 do
+                  IO.eprintln s!"=== RECURSOR ERROR {((← e.data.toString).take 1500)}"
+              set s
           catch e =>
             if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
               IO.eprintln s!"=== RECURSOR FAILED: {(← e.toMessageData.toString).take 600}"
