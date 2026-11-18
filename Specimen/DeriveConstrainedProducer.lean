@@ -1875,7 +1875,7 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
   -- (`force`: derive a schedule even so, for a total worker the instance does not give)
   -- (deriving for total workers: only a total instance makes one unnecessary)
   let instanceExists ← if force then pure false
-    else if ← totalScheduleMode.get then
+    else if ← Scoring.totalScheduleMode.get then
       if key.deriveSort == .Checker || key.deriveSort == .Enumerator then hasTotalInstance key
       else instanceExistsFor key
     else instanceExistsFor key
@@ -2508,11 +2508,11 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
     search where nothing total can (a checker that generates a value only to check it, say). -/
 def totalRederive (key : SpecKey) (seen : IO.Ref (Std.HashSet SpecKey)) : CommandElabM Unit := do
   let memo ← IO.mkRef ({} : Std.HashMap SpecKey MemoEntry)
-  totalScheduleMode.set true
+  Scoring.totalScheduleMode.set true
   try
     let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
   finally
-    totalScheduleMode.set false
+    Scoring.totalScheduleMode.set false
   let memoV ← memo.get
   let used := (collectUsedDeps key memoV).toList.filter fun k => match memoV[k]? with
     | some (MemoEntry.done s) => !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)

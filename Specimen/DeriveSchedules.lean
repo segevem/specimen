@@ -1319,11 +1319,6 @@ def recordChosenOrder [Monad m] [MonadEnv m] (key : SpecKey) (ctorName : Name) (
   modifyEnv (chosenOrdersExt.modifyState · (fun l =>
     (key, ctorName, order) :: l.filter (fun (k, c, _) => !(k == key && c == ctorName))))
 
-/-- Set while deriving schedules for total workers (`Specimen.DeriveTotal`): a constructor with no pinned
-    order takes its premises in declaration order, the data flow a relation is usually written in, so
-    each premise is checked or produced from what the ones before it bound. -/
-initialize totalScheduleMode : IO.Ref Bool ← IO.mkRef false
-
 /-- Prefix-search counters: nodes, leaves, bounds computed, ns in bounds, ns in leaf scoring,
 prunes. TEMPORARY instrumentation. -/
 initialize prefixSearchStats : IO.Ref (Array Nat) ← IO.mkRef #[0, 0, 0, 0, 0, 0]
@@ -1376,9 +1371,7 @@ partial def searchBestScheduleM (ctorName : Name) (vars : List TypedVar)
   let toDeriver := fun (i : Nat) => if i < nlStart then i else i + nlCount
   let isNonlinear := fun (j : Nat) => nlStart ≤ j && j < nlStart + nlCount
   let toInterp := fun (j : Nat) => if j < nlStart then j else j - nlCount
-  let declOrder : Option (List Nat) := if (← totalScheduleMode.get) then
-      some (List.range (hypotheses.length - nlCount)) else none
-  let pinnedOrder := (((← getPinnedOrders).find? key ctorName) <|> declOrder).map (fun o =>
+  let pinnedOrder := ((← getPinnedOrders).find? key ctorName).map (fun o =>
     -- The non-linear equalities go *last*. By then every premise that could bind either side has run,
     -- so each one is either a check (both sides bound) or produces the duplicate from the original —
     -- which is exactly what the conclusion's repeated variable means. Placing one first could ask it to

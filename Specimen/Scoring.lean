@@ -552,17 +552,86 @@ def getActiveScoreType [Monad m] [MonadOptions m] : m Name := do
   let s : String := Lean.Option.get (← getOptions) specimen.scoreType
   return s.toName
 
-/-- Resolve the active scoring bundle. -/
+/-! ## Totality
+
+Set while deriving schedules for total workers (`Specimen.DeriveTotal`, `totalRederive`): the active
+bundle is then wrapped (`totalBundle`) so that schedules no total worker can run lose to those it
+can, whatever else they cost. -/
+
+initialize totalScheduleMode : IO.Ref Bool ← IO.mkRef false
+
+/-- A score with, first, how many of a schedule's steps no total worker can take. -/
+structure TotalScore where
+  infinite : Nat
+  inner : Score
+
+instance : Inhabited TotalScore := ⟨⟨0, default⟩⟩
+deriving instance TypeName for TotalScore
+
+def TotalScore.of (s : Score) : TotalScore := (s.val.get? TotalScore).getD ⟨0, s⟩
+
+/-- Whether no total worker can take `step`: a value drawn unconstrained, or a search or check of a
+    mode whose own schedules have such a step (by its score, read from the memo, as the
+    dependency-aware scorer reads costs), or that could not be derived. A mode not derived yet, or
+    in progress, counts as total: the score is then a bound. -/
+def totalStepInfinite (memo : Std.HashMap SpecKey MemoEntry) (step : ScheduleStep) : Nat :=
+  match step with
+  | .Unconstrained .. => 1
+  | .SuchThat _ (.NonRec _) _ | .Check (.NonRec _) _ =>
+    let bad := (collectNonRecDeps [step]).any fun dep =>
+      if dep.kind == .relation || dep.kind == .checker then
+        let k : SpecKey := { inductiveName := dep.inductiveName, outputIndices := dep.outputIndices,
+                             deriveSort := dep.deriveSort }
+        match memo[k]? with
+        | some (.done s) => !s.alreadyExists && (TotalScore.of s.score).infinite > 0
+        | some (.failed _) => true
+        | _ => false
+      else false
+    if bad then 1 else 0
+  | _ => 0
+
+/-- `b`, with totality first: lexicographically, fewer steps no total worker can take, then `b`. A
+    mode's count is its worst constructor's (`> 0` is all that propagates). -/
+def totalBundle (b : ScorerBundle) : ScorerBundle :=
+  let wrap (inf : Nat) (s : Score) : Score :=
+    { val := Dynamic.mk (TotalScore.mk inf s)
+      reprFn := fun d => match d.get? TotalScore with
+        | some t => s!"(∞ {t.infinite}) {b.reprScore t.inner}"
+        | none => "<total score>" }
+  let un := TotalScore.of
+  let maxInf (ss : List Score) : Nat := ss.foldl (fun a s => max a (un s).infinite) 0
+  { b with
+    stepScorer := fun key memo ins step => do
+      return wrap (totalStepInfinite memo step) (← b.stepScorer key memo ins step)
+    scheduleScorer := fun ss =>
+      wrap (ss.foldl (fun a s => a + (un s).infinite) 0) (b.scheduleScorer (ss.map (un · |>.inner)))
+    leafAggregator := fun ls =>
+      wrap (maxInf (ls.map (·.2))) (b.leafAggregator (ls.map fun (n, s) => (n, (un s).inner)))
+    inductiveAggregator := fun ss => wrap (maxInf ss) (b.inductiveAggregator (ss.map (un · |>.inner)))
+    isBetter := fun x y =>
+      let x := un x; let y := un y
+      x.infinite < y.infinite || (x.infinite == y.infinite && b.isBetter x.inner y.inner)
+    combineScores := fun x y => wrap ((un x).infinite + (un y).infinite) (b.combineScores (un x).inner (un y).inner)
+    reprScore := fun s => s.reprFn s.val
+    emptyScore := wrap 0 b.emptyScore
+    penaltyScore := wrap 0 b.penaltyScore
+    worstScore := wrap 1000000 b.worstScore
+    scoreBadness := fun s => b.scoreBadness (un s).inner
+    wholeScheduleScorer := b.wholeScheduleScorer.map fun w => fun key memo ins steps => do
+      return wrap (steps.foldl (fun a st => a + totalStepInfinite memo st) 0) (← w key memo ins steps)
+    -- (the whole-schedule scorer serves the search; its incremental form is the base bundle's alone)
+    incrementalScorer := none }
+
+/-- Resolve the active scoring bundle (for total workers, with totality first). -/
 def getActiveScorerBundle : MetaM ScorerBundle := do
   let scoreType ← getActiveScoreType
   let bundles ← scorerBundles.get
-  match bundles.find? (·.scoreTypeName == scoreType) with
-  | some bundle => return bundle
-  | none =>
+  let bundle := match bundles.find? (·.scoreTypeName == scoreType) with
+    | some bundle => bundle
     -- Fall back to first registered bundle
-    match bundles[0]? with
-    | some bundle => return bundle
-    | none => return default
+    | none => bundles[0]?.getD default
+  if ← totalScheduleMode.get then return totalBundle bundle
+  return bundle
 
 ----------------------------------------------
 -- Built-in: default strategy (sum of best)
