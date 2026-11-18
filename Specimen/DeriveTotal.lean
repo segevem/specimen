@@ -481,13 +481,15 @@ def bwdScript (arity : Name → Nat) (enum : Bool) (steps : List ScheduleStep) :
       ts := ts.push (← `(tactic| try (split <;> try contradiction)))
     | .Check src _ =>
       ts := ts.push (← `(tactic|
-        refine (Bool.and_eq_true _ _).mpr ⟨$(← lawApp arity false src).mpr (by assumption), ?_⟩))
+        refine (Bool.and_eq_true _ _).mpr ⟨by apply $(← lawApp arity false src).mpr; assumption, ?_⟩))
     | .SuchThat vs src _ =>
       let holes ← vs.toArray.mapM fun _ => `(_)
+      -- (the law's arguments from the goal, before the premise is looked for)
+      ts := ts.push (← `(tactic| apply $(← lawApp arity true src).mpr))
       if vs.length ≥ 2 && src matches .NonRec _ then
-        ts := ts.push (← `(tactic| refine $(← lawApp arity true src).mpr ⟨$(← tupleTerm holes), by assumption, ?_⟩))
+        ts := ts.push (← `(tactic| refine ⟨$(← tupleTerm holes), by assumption, ?_⟩))
       else
-        ts := ts.push (← `(tactic| refine $(← lawApp arity true src).mpr ⟨$[$holes],*, by assumption, ?_⟩))
+        ts := ts.push (← `(tactic| refine ⟨$[$holes],*, by assumption, ?_⟩))
       ts := ts.push (← `(tactic| try dsimp only))
     | .Unconstrained .. => throwError "DeriveTotal: unsupported step"
   ts := ts.push (← `(tactic| try dsimp only))
@@ -518,7 +520,7 @@ partial def fwdTrees (arity : Name → Nat) (enum : Bool) (ctors : Array Name) (
         `(tactic| (rcases h with h | h
                    next => $(← orSplit rest):tactic
                    next => $(← fwdTree arity enum ctors t):tactic))
-    `(tactic| (simp only [Bool.or_eq_true] at h; $(← orSplit ts.reverse):tactic))
+    `(tactic| ((try simp only [Bool.or_eq_true] at h); $(← orSplit ts.reverse):tactic))
 
 partial def fwdTree (arity : Name → Nat) (enum : Bool) (ctors : Array Name) : Tree → TermElabM (TSyntax `tactic)
   | .leaf i st os => fwdScript arity enum ctors[i]! st os
@@ -536,7 +538,7 @@ partial def bwdTrees (arity : Name → Nat) (enum : Bool) (ts : List Tree) (i : 
   let some j := ts.findIdx? (·.rules.contains i) | `(tactic| fail "DeriveTotal: rule not found")
   let t ← bwdTree arity enum ts[j]! i
   if ts.length == 1 then return t
-  `(tactic| (simp only [Bool.or_eq_true]; refine $(← disjPath j ts.length); $t:tactic))
+  `(tactic| ((try simp only [Bool.or_eq_true]); refine $(← disjPath j ts.length); $t:tactic))
 
 partial def bwdTree (arity : Name → Nat) (enum : Bool) (t : Tree) (i : Nat) : TermElabM (TSyntax `tactic) :=
   match t with
@@ -749,9 +751,12 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
   let env ← getEnv
   let say (msg : MessageData) : CommandElabM Unit := do if report then logInfo msg
   let mut ms : Array Member := #[]
+  let ns ← getCurrNamespace
   for (key, w, indSched) in comp do
     let enum := key.deriveSort == .Enumerator
     if !(enum || key.deriveSort == .Checker) || indSched.alreadyExists then continue
+    -- (derived already, on demand for an earlier component)
+    if env.contains (ns ++ lawName w enum) || env.contains (lawName w enum) then continue
     let what := if enum then "enumerator" else "checker"
     let indInfo ← getConstInfoInduct key.inductiveName
     let rewrite (steps : List ScheduleStep) := (rewriteMutualCalls steps siblings).map fun
@@ -801,7 +806,6 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
       for c in cmds do
         try elabCommand c catch e => logError e.toMessageData
     let env' ← getEnv
-    let ns ← getCurrNamespace
     let ok := errors (← get) == errors saved && ms.all fun m =>
       env'.contains (ns ++ lawName m.worker m.enum) || env'.contains (lawName m.worker m.enum)
     if ok then
