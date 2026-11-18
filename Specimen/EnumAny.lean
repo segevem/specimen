@@ -19,4 +19,14 @@ class EnumAny (α : Type u) (P : α → Prop) where
 instance {α : Type u} {P : α → Prop} [EnumAny α P] : Decidable (∃ x, P x) :=
   decidable_of_iff (EnumAny.any (P := P) (fun _ => true)) (by simp [EnumAny.any_iff])
 
+/-- An equation's one solution: `x = e` searched for `x`. -/
+instance {α : Type u} (e : α) : EnumAny α (fun x => x = e) where
+  any k := k e
+  any_iff k := ⟨fun h => ⟨e, rfl, h⟩, fun ⟨_, hx, h⟩ => hx ▸ h⟩
+
+/-- `e = x` searched for `x`. -/
+instance {α : Type u} (e : α) : EnumAny α (fun x => e = x) where
+  any k := k e
+  any_iff k := ⟨fun h => ⟨e, rfl, h⟩, fun ⟨_, hx, h⟩ => hx ▸ h⟩
+
 end Specimen

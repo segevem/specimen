@@ -1623,10 +1623,21 @@ private def classifyLocality (key : SpecKey) (src : Source) : CallLocality :=
 /-- Whether `key` has a total instance: `Decidable` for a checker, `Specimen.EnumAny` for an
     enumerator of one output, at any arguments. -/
 def hasTotalInstance (key : SpecKey) : MetaM Bool := do
+  -- (the open arguments, opaque one depth down: an instance for all arguments is found, and none
+  -- is chosen by assigning them)
+  -- (`EnumAny ty p` built by hand: its universe unified with `ty`'s, which `mkAppM` will not leave open)
+  let enumAny (ty p : Expr) : MetaM Expr := do
+    let v ← mkFreshLevelMVar
+    unless ← isDefEq (← inferType ty) (mkSort (.succ v)) do throwError "not a type"
+    return mkApp2 (.const ``Specimen.EnumAny [v]) ty p
+  let synthOpaque (ty : Expr) : MetaM Bool := do
+    let ty ← instantiateMVars ty
+    Meta.withNewMCtxDepth do return (← Meta.synthInstance? ty).isSome
   try
     Meta.withNewMCtxDepth do
       let info ← getConstInfo key.inductiveName
-      let mut t : Expr := .const key.inductiveName (info.levelParams.map fun _ => .zero)
+      let lvls ← info.levelParams.mapM fun _ => mkFreshLevelMVar
+      let mut t : Expr := .const key.inductiveName lvls
       let arity := (← getComponentsOfArrowType info.type).size - 1
       let mut args : Array Expr := #[]
       for _ in List.range arity do
@@ -1634,7 +1645,7 @@ def hasTotalInstance (key : SpecKey) : MetaM Bool := do
         args := args.push mv
         t := .app t mv
       match key.deriveSort, key.outputIndices with
-      | .Checker, [] => return (← Meta.synthInstance? (← mkAppM ``Decidable #[t])).isSome
+      | .Checker, [] => return (← synthOpaque (← mkAppM ``Decidable #[t]))
       | .Enumerator, is@(_ :: _ :: _) =>
         -- a tuple of the outputs, right-nested in the order of the arguments
         let tys ← is.toArray.mapM fun i => inferType args[i]!
@@ -1647,15 +1658,15 @@ def hasTotalInstance (key : SpecKey) : MetaM Bool := do
             let v ← if k + 1 < is.length then mkAppM ``Prod.fst #[rest] else pure rest
             a := a.set! is[k]! v
             if k + 1 < is.length then rest ← mkAppM ``Prod.snd #[rest]
-          Meta.mkLambdaFVars #[p] (mkAppN (.const key.inductiveName (info.levelParams.map fun _ => .zero)) a)
-        return (← Meta.synthInstance? (← mkAppM ``Specimen.EnumAny #[ty, p])).isSome
+          Meta.mkLambdaFVars #[p] (mkAppN (.const key.inductiveName lvls) a)
+        return (← synthOpaque (← enumAny ty p))
       | .Enumerator, [i] =>
         let ty ← inferType args[i]!
         let p ← Meta.withLocalDeclD `x ty fun x => do
-          let app := mkAppN (.const key.inductiveName (info.levelParams.map fun _ => .zero))
+          let app := mkAppN (.const key.inductiveName lvls)
             (args.set! i x)
           Meta.mkLambdaFVars #[x] app
-        return (← Meta.synthInstance? (← mkAppM ``Specimen.EnumAny #[ty, p])).isSome
+        return (← synthOpaque (← enumAny ty p))
       | _, _ => return false
   catch _ => return false
 
@@ -1676,8 +1687,7 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
     bounded, so the score is a bound. -/
 def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) :
     MetaM Bool := do
-  -- a proposition that is not a relation (`a < b`) is decided, not searched; an equation, solved
-  if depKey.inductiveName == ``Eq then return false
+  -- a proposition that is not a relation (`a < b`) is decided, not searched
   unless ← isInductive depKey.inductiveName do return false
   match memo[depKey]? with
   | some (.done s) =>
