@@ -1,6 +1,7 @@
 import Specimen.Schedules
 import Specimen.Debug
 import Specimen.SizeChange
+import Specimen.EnumAny
 import Lean
 
 /-!
@@ -1619,6 +1620,45 @@ private def classifyLocality (key : SpecKey) (src : Source) : CallLocality :=
     if indName == key.inductiveName then .SameIndExt
     else .External
 
+/-- Whether `key` has a total instance: `Decidable` for a checker, `Specimen.EnumAny` for an
+    enumerator of one output, at any arguments. -/
+def hasTotalInstance (key : SpecKey) : MetaM Bool := do
+  try
+    Meta.withNewMCtxDepth do
+      let info ← getConstInfo key.inductiveName
+      let mut t : Expr := .const key.inductiveName (info.levelParams.map fun _ => .zero)
+      let arity := (← getComponentsOfArrowType info.type).size - 1
+      let mut args : Array Expr := #[]
+      for _ in List.range arity do
+        let mv ← Meta.mkFreshExprMVar (some (← inferType t).bindingDomain!)
+        args := args.push mv
+        t := .app t mv
+      match key.deriveSort, key.outputIndices with
+      | .Checker, [] => return (← Meta.synthInstance? (← mkAppM ``Decidable #[t])).isSome
+      | .Enumerator, is@(_ :: _ :: _) =>
+        -- a tuple of the outputs, right-nested in the order of the arguments
+        let tys ← is.toArray.mapM fun i => inferType args[i]!
+        let mut ty := tys.back!
+        for t' in tys.pop.reverse do ty ← mkAppM ``Prod #[t', ty]
+        let p ← Meta.withLocalDeclD `p ty fun p => do
+          let mut a := args
+          let mut rest := p
+          for h : k in [:is.length] do
+            let v ← if k + 1 < is.length then mkAppM ``Prod.fst #[rest] else pure rest
+            a := a.set! is[k]! v
+            if k + 1 < is.length then rest ← mkAppM ``Prod.snd #[rest]
+          Meta.mkLambdaFVars #[p] (mkAppN (.const key.inductiveName (info.levelParams.map fun _ => .zero)) a)
+        return (← Meta.synthInstance? (← mkAppM ``Specimen.EnumAny #[ty, p])).isSome
+      | .Enumerator, [i] =>
+        let ty ← inferType args[i]!
+        let p ← Meta.withLocalDeclD `x ty fun x => do
+          let app := mkAppN (.const key.inductiveName (info.levelParams.map fun _ => .zero))
+            (args.set! i x)
+          Meta.mkLambdaFVars #[x] app
+        return (← Meta.synthInstance? (← mkAppM ``Specimen.EnumAny #[ty, p])).isSome
+      | _, _ => return false
+  catch _ => return false
+
 /-- A mode's inputs that are type parameters (not parts of a value), for the size-change analysis. -/
 def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
   let some (.inductInfo ii) := (← getEnv).find? sched.key.inductiveName | return []
@@ -1631,12 +1671,14 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
 
 /-- Whether a step searches or checks a mode no finite search covers (`BudgetAwareScore.unbounded`):
     its own score says so, or its recursion on itself does not terminate by size change on its
-    inputs (`SizeChange.selfTerminates`, the analysis behind the total workers). A mode not derived
-    yet, in progress, or with an instance of its own counts as bounded, so the score is a bound. -/
+    inputs (`SizeChange.selfTerminates`, the analysis behind the total workers), or it has an
+    instance of its own that is not total. A mode not derived yet, or in progress, counts as
+    bounded, so the score is a bound. -/
 def unboundedDep (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) : MetaM Bool := do
   match memo[depKey]? with
   | some (.done s) =>
-    if s.alreadyExists then return false
+    -- an instance of its own: bounded only if it is a total one
+    if s.alreadyExists then return !(← hasTotalInstance depKey)
     if (Score.unwrap BudgetAwareScore s.score).unbounded > 0 then return true
     return !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
   | some (.failed _) => return true

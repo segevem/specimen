@@ -794,7 +794,8 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
     changed := false
     let block := ms.toList.map fun m => (m.worker, m.enum)
     for m in ms do
-      let why := m.rules.findSome? fun r => r.steps.findSome? (unsupported block)
+      let why := m.rules.findSome? fun r => (r.steps.findSome? (unsupported block)).map
+        (s!"{r.ctor.componentsRev.head!}: " ++ ·)
       if let some why := why then
         say m!"{m.key.inductiveName}{m.key.outputIndices}: no total {if m.enum then "enumerator" else "checker"} ({why})"
         ms := ms.filter (·.worker != m.worker)

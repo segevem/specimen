@@ -1776,45 +1776,6 @@ def instanceExistsFor (key : SpecKey) (plausible : Bool := false) : TermElabM Bo
         buildAndCheck 0 (.const key.inductiveName indLevelsForCheck) #[] 0
     catch _ => pure false
 
-/-- Whether `key` has a total instance: `Decidable` for a checker, `Specimen.EnumAny` for an
-    enumerator of one output, at any arguments. -/
-def hasTotalInstance (key : SpecKey) : TermElabM Bool := do
-  try
-    Meta.withNewMCtxDepth do
-      let info ← getConstInfo key.inductiveName
-      let mut t : Expr := .const key.inductiveName (info.levelParams.map fun _ => .zero)
-      let arity := (← getComponentsOfArrowType info.type).size - 1
-      let mut args : Array Expr := #[]
-      for _ in List.range arity do
-        let mv ← Meta.mkFreshExprMVar (some (← inferType t).bindingDomain!)
-        args := args.push mv
-        t := .app t mv
-      match key.deriveSort, key.outputIndices with
-      | .Checker, [] => return (← Meta.synthInstance? (← mkAppM ``Decidable #[t])).isSome
-      | .Enumerator, is@(_ :: _ :: _) =>
-        -- a tuple of the outputs, right-nested in the order of the arguments
-        let tys ← is.toArray.mapM fun i => inferType args[i]!
-        let mut ty := tys.back!
-        for t' in tys.pop.reverse do ty ← mkAppM ``Prod #[t', ty]
-        let p ← Meta.withLocalDeclD `p ty fun p => do
-          let mut a := args
-          let mut rest := p
-          for h : k in [:is.length] do
-            let v ← if k + 1 < is.length then mkAppM ``Prod.fst #[rest] else pure rest
-            a := a.set! is[k]! v
-            if k + 1 < is.length then rest ← mkAppM ``Prod.snd #[rest]
-          Meta.mkLambdaFVars #[p] (mkAppN (.const key.inductiveName (info.levelParams.map fun _ => .zero)) a)
-        return (← Meta.synthInstance? (← mkAppM ``Specimen.EnumAny #[ty, p])).isSome
-      | .Enumerator, [i] =>
-        let ty ← inferType args[i]!
-        let p ← Meta.withLocalDeclD `x ty fun x => do
-          let app := mkAppN (.const key.inductiveName (info.levelParams.map fun _ => .zero))
-            (args.set! i x)
-          Meta.mkLambdaFVars #[x] app
-        return (← Meta.synthInstance? (← mkAppM ``Specimen.EnumAny #[ty, p])).isSome
-      | _, _ => return false
-  catch _ => return false
-
 /-- Recursively derives the best schedule for a SpecKey, populating the memo with
     all transitive dependencies. Returns the score for this spec.
 
@@ -2476,7 +2437,7 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
   for key in ← liftTermElabM (totalDepKeys comp) do
     if (← seen.get).contains key then continue
     seen.modify (·.insert key)
-    if ← liftTermElabM (hasTotalInstance key) then continue
+    if ← liftTermElabM (Scoring.hasTotalInstance key) then continue
     let memo ← IO.mkRef ({} : Std.HashMap SpecKey MemoEntry)
     let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
     let memoV ← memo.get
@@ -2529,6 +2490,17 @@ def compileSpecComponents (components : List (List SpecKey))
   let parallel := Lean.Option.get (← getOptions) specimen.parallelCodegen
   -- the modes tried for total workers on demand (`specimen.emitTotal`)
   let totalSeen ← IO.mkRef ({} : Std.HashSet SpecKey)
+  -- (debugging: each checker or enumerator mode the score finds unbounded, and its score)
+  if Lean.Option.get (← getOptions) specimen.emitTotal && (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+    let bundle ← liftTermElabM Scoring.getActiveScorerBundle
+    for (k, e) in finalMemo.toList do
+      if let .done s := e then
+        if (k.deriveSort == .Checker || k.deriveSort == .Enumerator) && !s.alreadyExists then
+          let sc := bundle.reprScore s.score
+          if !(sc.splitOn "unbounded := 0,").length > 1 then
+            IO.eprintln s!"=== UNBOUNDED {k.inductiveName}{k.outputIndices}: {sc.take 120}"
+            for (c, (steps, _)) in s.baseSchedules ++ s.recSchedules do
+              IO.eprintln s!"  {c}: {steps.map ppStep}"
   let mut pending : Array (Array (SpecKey × Name) × Array (SpecKey × Option (Task (Except Exception
       ((TSyntax `command × TSyntax `command) × MessageLog × Nat × Option (String × String)))))) := #[]
   for comp in components do
