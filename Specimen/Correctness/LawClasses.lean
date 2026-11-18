@@ -64,6 +64,17 @@ instance (priority := low) {P : Prop} [DecOpt P] [DecOptCompleteAll P] : DecOptC
 instance (priority := low) {P : Prop} [DecOpt P] [DecOptRefuteCompleteAll P] : DecOptRefuteComplete P :=
   ⟨fun h => ⟨0, fun s _ => DecOptRefuteCompleteAll.ok h s⟩⟩
 
+/-- A premise whose check is complete and refutation-complete at every size is decided by its check
+    (at size `0`): for a hand-written `DecOpt` with those laws, the total workers' `Decidable`. Not an
+    instance (with the next two, a cycle); `DeriveTotal` declares one for each premise that needs it. -/
+def decidableOfDecOptAll (P : Prop) [DecOpt P] [DecOptCompleteAll P] [DecOptRefuteCompleteAll P] :
+    Decidable P :=
+  match h : DecOpt.decOpt (P := P) 0 with
+  | .ok true => isTrue (Classical.byContradiction fun hn => by
+      rw [DecOptRefuteCompleteAll.ok hn 0] at h; cases h)
+  | .ok false => isFalse fun hp => by rw [DecOptCompleteAll.ok hp 0] at h; cases h
+  | .error _ => isFalse fun hp => by rw [DecOptCompleteAll.ok hp 0] at h; cases h
+
 /-- A decidable premise is checked by deciding it, at every size. -/
 instance {P : Prop} [Decidable P] : DecOptCompleteAll P := ⟨fun h _ => by simp [DecOpt.decOpt, h]⟩
 instance {P : Prop} [Decidable P] : DecOptRefuteCompleteAll P := ⟨fun h _ => by simp [DecOpt.decOpt, h]⟩

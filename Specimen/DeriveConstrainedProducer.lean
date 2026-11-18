@@ -2425,7 +2425,19 @@ def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) : TermEla
   for (key, _, s) in comp do
     unless key.deriveSort == .Checker || key.deriveSort == .Enumerator do continue
     for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
-      for step in steps do
+      for (step, j) in steps.zipIdx do
+        -- a search whose value a later call takes (one of the component's, possibly), and that a
+        -- size summary bounds, decides its premise again (`EnumAny.anyD`): the relation's checker too
+        if let .SuchThat [(v, _)] (.NonRec (r, _)) .Enumerator := step then
+          let later := steps.drop (j + 1) |>.any fun
+            | .Check (.Rec _ as) _ | .Check (.MutRec _ as) _
+            | .SuchThat _ (.Rec _ as) _ | .SuchThat _ (.MutRec _ as) _
+            | .Check (.NonRec (_, as)) _ | .SuchThat _ (.NonRec (_, as)) _ =>
+              as.any fun a => (varsInConstructorExpr a).contains v
+            | _ => false
+          if later && r != ``Eq && (← isInductive r) && !(← Specimen.SizeSummary.summaries r).isEmpty then
+            let k : SpecKey := { inductiveName := r, outputIndices := [], deriveSort := .Checker }
+            if !out.contains k then out := out ++ [k]
         let k? : Option SpecKey := match step with
           | .Check (.NonRec (r, _)) _ => some { inductiveName := r, outputIndices := [], deriveSort := .Checker }
           | .SuchThat vs (.NonRec (r, args)) .Enumerator =>
@@ -2449,6 +2461,10 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
     if (← seen.get).contains key then continue
     seen.modify (·.insert key)
     if ← liftTermElabM (Specimen.hasTotalInstance key) then continue
+    -- a hand-written check complete and refutation-complete at every size: decided by it
+    if key.deriveSort == .Checker && key.outputIndices.isEmpty then
+      if let some cmd ← liftTermElabM (Specimen.DeriveTotal.decOptDecidableCmd key.inductiveName) then
+        try elabCommand cmd; continue catch e => logError e.toMessageData
     let memo ← IO.mkRef ({} : Std.HashMap SpecKey MemoEntry)
     let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
     let memoV ← memo.get

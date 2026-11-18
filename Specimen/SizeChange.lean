@@ -1,4 +1,5 @@
 import Specimen.Schedules
+import Specimen.SizeSummary
 
 /-!
 # Size-change termination, and the measures Lean checks
@@ -104,19 +105,80 @@ inductive Cert where
   | sum (inputs : Array (List Nat))
   /-- Inputs of each member (`none`: the constant `0`), lexicographically. -/
   | lex (inputs : Array (List (Option Nat)))
+  /-- An input of each member, `scale * sizeOf x + rank`: every call's input no larger, a call that
+      does not shrink it to a member of lower rank. -/
+  | scaled (inputs : Array Nat) (ranks : Array Nat) (scale : Nat)
   deriving Inhabited, Repr
+
+/-- Each member's candidate inputs, pruned to arc consistency: an input stays only if every call
+    from the member (to it) has a candidate of the callee (caller) that `ok` relates it to. -/
+def consistent (arity : Array Nat) (calls : List Call) (ok : Call → Nat → Nat → Bool) :
+    Array (List Nat) := Id.run do
+  let mut cands : Array (List Nat) := arity.map List.range
+  let mut changed := true
+  while changed do
+    changed := false
+    for c in calls do
+      if c.caller == c.callee then
+        let keep := cands[c.caller]!.filter fun p => ok c p p
+        if keep.length != cands[c.caller]!.length then
+          cands := cands.set! c.caller keep
+          changed := true
+      else
+        let keepF := cands[c.caller]!.filter fun p => cands[c.callee]!.any (ok c p ·)
+        if keepF.length != cands[c.caller]!.length then
+          cands := cands.set! c.caller keepF
+          changed := true
+        let keepG := cands[c.callee]!.filter fun q => cands[c.caller]!.any (ok c · q)
+        if keepG.length != cands[c.callee]!.length then
+          cands := cands.set! c.callee keepG
+          changed := true
+  return cands
 
 /-- Each member's input decreasing on every call, by `sizeOf`: candidates, at most `limit`. -/
 def singles (arity : Array Nat) (calls : List Call) (limit : Nat := 16) : List (Array Nat) := Id.run do
   let ok (c : Call) (p q : Nat) : Bool := match entry c p q with
     | some e => e.weight ≥ 1
     | none => false
-  let cands : Array (List Nat) := arity.mapIdx fun f n =>
-    (List.range n).filter fun p => calls.all fun c => c.caller != f || c.callee != f || ok c p p
+  let cands := consistent arity calls ok
   let mut partials : List (Array Nat) := [#[]]
   for f in [:arity.size] do
     partials := (partials.flatMap fun acc => cands[f]!.map acc.push).take 256
   return (partials.filter fun asg => calls.all fun c => ok c asg[c.caller]! asg[c.callee]!).take limit
+
+/-- An input of each member and ranks: every call's argument no larger than the caller's input, one
+    that is not smaller (a search's output, by a size summary, say) to a member of lower rank. The
+    ranks are the longest paths of such calls (none may form a cycle), the scale one more than the
+    highest, so that a call that shrinks its input decreases the measure whatever the ranks. -/
+def scaledCerts (arity : Array Nat) (calls : List Call) (limit : Nat := 8) :
+    List (Array Nat × Array Nat × Nat) := Id.run do
+  let wt (c : Call) (p q : Nat) : Option Int :=
+    (entry c p q).bind fun e => if e.weight ≥ 0 then some e.weight else none
+  let cands := consistent arity calls fun c p q => match wt c p q with
+    | some w => c.caller != c.callee || w ≥ 1
+    | none => false
+  let mut partials : List (Array Nat) := [#[]]
+  for f in [:arity.size] do
+    partials := (partials.flatMap fun acc => cands[f]!.map acc.push).take 256
+  let mut out := []
+  for asg in partials do
+    unless calls.all fun c => (wt c asg[c.caller]! asg[c.callee]!).isSome do continue
+    let flat := calls.filter fun c => wt c asg[c.caller]! asg[c.callee]! == some 0
+    if flat.isEmpty then continue
+    let mut rank : Array Nat := Array.replicate arity.size 0
+    let mut stable := false
+    let mut rounds := 0
+    while !stable && rounds ≤ arity.size do
+      stable := true
+      rounds := rounds + 1
+      for c in flat do
+        if rank[c.caller]! < rank[c.callee]! + 1 then
+          rank := rank.set! c.caller (rank[c.callee]! + 1)
+          stable := false
+    unless stable do continue
+    out := out ++ [(asg, rank, rank.foldl max 0 + 1)]
+    if out.length ≥ limit then break
+  return out
 
 /-- Inputs of each member whose `sizeOf`s sum decreases on every call: start from every input with a
     known relation, drop those a call does not bound by one of the caller's, and check what is left
@@ -197,9 +259,9 @@ partial def patDepths (env : Environment) : Pattern → Nat → List (Name × Na
     variable's depth, less one for each constructor the argument adds around it (`y :: rest`, from
     `x :: y :: rest`, is one below). Arguments mentioning no variable (types, literals) are passed
     over; one mentioning two inputs has none. -/
-partial def argOrigin (orig : Std.HashMap Name (List (Nat × Nat))) (types : List Name) :
+partial def argOrigin (orig : Std.HashMap Name (List (Nat × Int × Bool))) (types : List Name) :
     ConstructorExpr → List (Nat × Int × Bool)
-  | .Unknown v => (orig[v]?.getD []).map fun (i, d) => (i, (d : Int), d == 0)
+  | .Unknown v => (orig[v]?.getD []).map fun (i, d, exact) => (i, d, exact && d == 0)
   -- (`id e`, which a rule writes to fix a mode, is `e`)
   | .FuncApp ``id args => match args.getLast? with
     | some a => argOrigin orig types a
@@ -239,10 +301,12 @@ partial def expandCE (shape : Std.HashMap Name ConstructorExpr) (rep : Std.HashM
 
 /-- A rule's calls: the callee, and for each of its arguments the caller's inputs it is a part of, how
     many constructors below each, and whether it is that input. -/
-def ruleCalls (env : Environment) (inputs types : List Name) (steps : List ScheduleStep) :
+def ruleCalls (env : Environment) (inputs types : List Name) (steps : List ScheduleStep)
+    (sums : Name → List SizeSummary.Fact := fun _ => []) :
     List (Name × List (List (Nat × Int × Bool))) := Id.run do
-  let mut orig : Std.HashMap Name (List (Nat × Nat)) := {}
-  for (x, i) in inputs.zipIdx do orig := orig.insert x [(i, 0)]
+  -- each variable's inputs, how far below each, and whether it is a part of it (not only no larger)
+  let mut orig : Std.HashMap Name (List (Nat × Int × Bool)) := {}
+  for (x, i) in inputs.zipIdx do orig := orig.insert x [(i, 0, true)]
   -- what each matched variable is, and which variables an equation made one
   let mut shape : Std.HashMap Name ConstructorExpr := {}
   let mut rep : Std.HashMap Name Name := {}
@@ -251,9 +315,18 @@ def ruleCalls (env : Environment) (inputs types : List Name) (steps : List Sched
     match step with
     | .Match _ s p =>
       shape := shape.insert s (constructorExprOfPattern p)
-      for (i, d) in orig[s]?.getD [] do
+      for (i, d, exact) in orig[s]?.getD [] do
         for (v, k) in patDepths env p 0 do
-          orig := orig.insert v ((orig[v]?.getD []) ++ [(i, d + k)])
+          orig := orig.insert v ((orig[v]?.getD []) ++ [(i, d + k, exact)])
+    -- a search's output bounded by an argument, by a size summary of its relation (`SizeSummary`)
+    | .SuchThat vs (.NonRec (r, args)) _ =>
+      for f in sums r do
+        let [i] := f.ins | continue
+        let some (.Unknown v) := args[f.out]? | continue
+        unless vs.any (·.1 == v) do continue
+        let some a := args[i]? | continue
+        for (i0, w, _) in argOrigin orig types a do
+          orig := orig.insert v ((orig[v]?.getD []) ++ [(i0, w - f.c, false)])
     -- an equation between variables: each is a part of what the other is
     | .Check (.NonRec (``Eq, args)) true =>
       match args.reverse with

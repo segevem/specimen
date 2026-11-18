@@ -24,6 +24,23 @@ theorem EnumAny.any_of {α : Type u} {P : α → Prop} [EnumAny α P] {k : α �
     (h : k x = true) : EnumAny.any (P := P) k = true :=
   (EnumAny.any_iff k).mpr ⟨x, hx, h⟩
 
+/-- A search whose continuation is told why its value satisfies `P`: each value found decided again.
+    For a recursive call on the value, which terminates by what `P` says of its size. -/
+def EnumAny.anyD {α : Type u} {P : α → Prop} [EnumAny α P] [DecidablePred P]
+    (k : (x : α) → P x → Bool) : Bool :=
+  EnumAny.any (P := P) fun x => if h : P x then k x h else false
+
+theorem EnumAny.anyD_iff {α : Type u} {P : α → Prop} [EnumAny α P] [DecidablePred P]
+    (k : (x : α) → P x → Bool) : EnumAny.anyD k = true ↔ ∃ x, ∃ h : P x, k x h = true := by
+  unfold EnumAny.anyD
+  rw [EnumAny.any_iff]
+  constructor
+  · rintro ⟨x, hx, h⟩
+    rw [dif_pos hx] at h
+    exact ⟨x, hx, h⟩
+  · rintro ⟨x, hx, h⟩
+    exact ⟨x, hx, by rw [dif_pos hx]; exact h⟩
+
 /-- Every value of a finite type, listed. -/
 class AllValues (α : Type u) where
   all : List α

@@ -93,13 +93,14 @@ def unsupported (block : List (Name × Bool)) (finite : List Name := []) : Sched
 open SizeChange in
 /-- The block's calls as call matrices (`SizeChange`): entry `(i, j)` from the caller's input `i` to
     the callee's argument `j`, by `argOrigin`. -/
-def blockCalls (env : Environment) (ms : Array Member) (depth : Nat) : List Call := Id.run do
+def blockCalls (env : Environment) (ms : Array Member) (depth : Nat)
+    (sums : Name → List SizeSummary.Fact := fun _ => []) : List Call := Id.run do
   let idx (w : Name) : Option Nat := ms.findIdx? (·.worker == w)
   let mut out : List Call := []
   for h : f in [:ms.size] do
     let m := ms[f]
     for r in m.rules do
-      for (g, args) in ruleCalls env m.inputs m.types r.steps do
+      for (g, args) in ruleCalls env m.inputs m.types r.steps sums do
         let some gi := idx g | continue
         let cols := ms[gi]!.inputs.length
         let mut mat : Array (Array (Option Entry)) :=
@@ -320,7 +321,7 @@ def tupleLam (vs : List (Name × Option ConstructorExpr)) (body : Term) : TermEl
   `(fun $(mkIdent `p):ident => match $(mkIdent `p):ident with | $pat => $body)
 
 /-- A rule's remaining steps as a term; `kont` is an enumerator's continuation. -/
-def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (steps : List ScheduleStep)
+def ruleBody (env : Environment) (enum : Bool) (dv : List Name) (kont : Ident) (steps : List ScheduleStep)
     (outs : List ConstructorExpr) : TermElabM Term := do
   let mut body ← if enum then do
       let os ← outs.toArray.mapM fun e => do
@@ -348,6 +349,13 @@ def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (steps : List Sche
         let ty ← hypTerm hyp
         `(@Specimen.EnumAny.any $ty (fun (_ : $ty) => True) _ (fun ($(mkIdent v) : $ty) => $body))
       | .SuchThat [v] (.NonRec hyp) _ => do
+        if dv.contains v.1 then
+          -- told why the value satisfies the premise, for a recursive call on it (`anyD`)
+          let k ← match v.2 with
+            | some ty => do `(fun ($(mkIdent v.1) : $(← ctorTerm ty)) _ => $body)
+            | none => `(fun $(mkIdent v.1):ident _ => $body)
+          `(@Specimen.EnumAny.anyD _ $(← lams [v] (← hypTerm hyp)) _ _ $k)
+        else
         `(@Specimen.EnumAny.any _ $(← lams [v] (← hypTerm hyp)) _ $(← lams [v] body))
       | .SuchThat vs (.NonRec hyp) _ => do
         let vs := searchOrder vs hyp.2
@@ -356,10 +364,10 @@ def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (steps : List Sche
   return body
 
 mutual
-partial def treesBody (env : Environment) (enum : Bool) (kont : Ident) (ts : List Tree) : TermElabM Term := do
+partial def treesBody (env : Environment) (enum : Bool) (dv : List Name) (kont : Ident) (ts : List Tree) : TermElabM Term := do
   let mut acc : Option Term := none
   for t in ts do
-    let d ← treeBody env enum kont t
+    let d ← treeBody env enum dv kont t
     acc := some (← match acc with
       | none => `(($d))
       | some a => `($a || ($d)))
@@ -367,12 +375,12 @@ partial def treesBody (env : Environment) (enum : Bool) (kont : Ident) (ts : Lis
   | some a => pure a
   | none => `(false)
 
-partial def treeBody (env : Environment) (enum : Bool) (kont : Ident) : Tree → TermElabM Term
-  | .leaf _ st os => ruleBody env enum kont st os
+partial def treeBody (env : Environment) (enum : Bool) (dv : List Name) (kont : Ident) : Tree → TermElabM Term
+  | .leaf _ st os => ruleBody env enum dv kont st os
   | .node e s arms wildcard => do
     let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
     for (p, ts) in arms do
-      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(← compilePattern e p) => $(← treesBody env enum kont ts)))
+      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(← compilePattern e p) => $(← treesBody env enum dv kont ts)))
     if wildcard then alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => false))
     `(match $(mkIdent s):ident with $alts:matchAlt*)
 end
@@ -386,8 +394,8 @@ def lawApp (arity : Name → Nat) (enum : Bool) : Source → TermElabM Term
 
 /-- (→) for a rule's remaining steps, `h` its hypothesis: split it, then apply the constructor (an
     enumerator's conclusion outputs read off `h`, the continuation's acceptance). -/
-def fwdScript (arity : Name → Nat) (enum : Bool) (ctor : Name) (steps : List ScheduleStep)
-    (outs : List ConstructorExpr) : TermElabM (TSyntax `tactic) := do
+def fwdScript (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctor : Name) (steps : List ScheduleStep)
+    (outs : List ConstructorExpr) (ri : Nat := 0) : TermElabM (TSyntax `tactic) := do
   let mut ts : Array (TSyntax `tactic) := #[]
   for step in steps do
     match step with
@@ -406,7 +414,9 @@ def fwdScript (arity : Name → Nat) (enum : Bool) (ctor : Name) (steps : List S
         ts := ts.push (← `(tactic| obtain ⟨$[$ps],*⟩ := p))
         ts := ts.push (← `(tactic| try dsimp only at hr h))
       else
-        ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src) h))
+        let law ← if vs.any (dv.contains ·.1) then `((Specimen.EnumAny.anyD_iff _).mp)
+          else lawApp arity true src
+        ts := ts.push (← `(tactic| replace h := $law h))
         for (v, _) in vs do
           ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, h⟩ := h))
         ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := h))
@@ -425,14 +435,18 @@ def fwdScript (arity : Name → Nat) (enum : Bool) (ctor : Name) (steps : List S
   if enum then
     let holes ← outs.toArray.mapM fun _ => `(_)
     ts := ts.push (← `(tactic| refine ⟨$[$holes],*, ?_, h⟩))
-  ts := ts.push (← `(tactic| apply $(mkIdent ctor) <;> first | assumption | rfl))
+  -- (`assumption` may fill a premise with another of the same shape, choosing a value wrongly:
+  -- then a search over which hypothesis fills which premise)
+  ts := ts.push (← `(tactic| first
+    | (apply $(mkIdent ctor) <;> first | assumption | rfl)
+    | solve_by_elim only [$(mkIdent ctor):ident, rfl, *]))
   let gs ← ts.mapM fun t => `(tactic| all_goals $t:tactic)
   `(tactic| ($[$gs]*))
 
 /-- (←) for a rule's remaining steps: discharge them by the constructor's premises (an enumerator's
     final step, the continuation, by `hk`). A check whose condition the simplifier has decided has no
     `if` left to split. -/
-def bwdScript (arity : Name → Nat) (enum : Bool) (steps : List ScheduleStep) : TermElabM (TSyntax `tactic) := do
+def bwdScript (arity : Name → Nat) (enum : Bool) (dv : List Name) (steps : List ScheduleStep) : TermElabM (TSyntax `tactic) := do
   let mut ts : Array (TSyntax `tactic) := #[]
   for step in steps do
     ts := ts.push (← `(tactic| try dsimp only))
@@ -452,11 +466,15 @@ def bwdScript (arity : Name → Nat) (enum : Bool) (steps : List ScheduleStep) :
     | .SuchThat vs (.NonRec _) _ =>
       let holes ← vs.toArray.mapM fun _ => `(_)
       -- (the law's arguments from the goal, before the premise is looked for)
-      ts := ts.push (← `(tactic| apply (Specimen.EnumAny.any_iff _).mpr))
-      if vs.length ≥ 2 then
-        ts := ts.push (← `(tactic| refine ⟨$(← tupleTerm holes), by assumption, ?_⟩))
+      if vs.any (dv.contains ·.1) then
+        ts := ts.push (← `(tactic| apply (Specimen.EnumAny.anyD_iff _).mpr))
       else
-        ts := ts.push (← `(tactic| refine ⟨$[$holes],*, by assumption, ?_⟩))
+        ts := ts.push (← `(tactic| apply (Specimen.EnumAny.any_iff _).mpr))
+      -- (the premise a hypothesis, or an equation the constructor's conclusion makes true)
+      if vs.length ≥ 2 then
+        ts := ts.push (← `(tactic| refine ⟨$(← tupleTerm holes), by first | assumption | rfl, ?_⟩))
+      else
+        ts := ts.push (← `(tactic| refine ⟨$[$holes],*, by first | assumption | rfl, ?_⟩))
       ts := ts.push (← `(tactic| try dsimp only))
     | .Unconstrained v _ _ =>
       -- the witness: the constructor's field for it, named as the schedule names it
@@ -473,51 +491,58 @@ def bwdScript (arity : Name → Nat) (enum : Bool) (steps : List ScheduleStep) :
 
 /-- The `i`th of `n` left-nested disjuncts (`((d₀ ∨ d₁) ∨ d₂) …`), as a term with a hole. -/
 partial def disjPath (i n : Nat) : TermElabM Term := do
+  -- (by `Bool.or_eq_true_iff`, not `simp`: the body can be hundreds of disjuncts)
   if n ≤ 1 then `(?_)
-  else if i == n - 1 then `(Or.inr ?_)
-  else `(Or.inl $(← disjPath i (n - 1)))
+  else if i == n - 1 then `(Bool.or_eq_true_iff.mpr (Or.inr ?_))
+  else `(Bool.or_eq_true_iff.mpr (Or.inl $(← disjPath i (n - 1))))
 
 mutual
 /-- (→) for `h : (t₁ || … || tₙ) = true`. -/
-partial def fwdTrees (arity : Name → Nat) (enum : Bool) (ctors : Array Name) (ts : List Tree) :
+partial def fwdTrees (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctors : Array Name) (ts : List Tree) :
     TermElabM (TSyntax `tactic) := do
   match ts with
-  | [t] => fwdTree arity enum ctors t
+  | [t] => fwdTree arity enum dv ctors t
   | _ =>
     let rec orSplit : List Tree → TermElabM (TSyntax `tactic)
       | [] => `(tactic| contradiction)
-      | [t] => fwdTree arity enum ctors t
+      | [t] => fwdTree arity enum dv ctors t
       | t :: rest => do
-        `(tactic| (rcases h with h | h
+        `(tactic| (replace h := Bool.or_eq_true_iff.mp h; rcases h with h | h
                    next => $(← orSplit rest):tactic
-                   next => $(← fwdTree arity enum ctors t):tactic))
-    `(tactic| ((try simp only [Bool.or_eq_true] at h); $(← orSplit ts.reverse):tactic))
+                   next => $(← fwdTree arity enum dv ctors t):tactic))
+    `(tactic| $(← orSplit ts.reverse):tactic)
 
-partial def fwdTree (arity : Name → Nat) (enum : Bool) (ctors : Array Name) : Tree → TermElabM (TSyntax `tactic)
-  | .leaf i st os => fwdScript arity enum ctors[i]! st os
+partial def fwdTree (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctors : Array Name) : Tree → TermElabM (TSyntax `tactic)
+  | .leaf i st os => fwdScript arity enum dv ctors[i]! st os i
+  | .node _ s [(p, ts)] false => do
+    -- a structure's one constructor: Lean may have compiled the match away (to projections), so
+    -- `split` would take the next `if` (another rule's check); take the variable apart instead
+    if irrefutableErased (← getEnv) p then
+      return ← `(tactic| (cases $(mkIdent s):ident; (try dsimp only at h); $(← fwdTrees arity enum dv ctors ts):tactic))
+    `(tactic| (split at h; next => $(← fwdTrees arity enum dv ctors ts):tactic; all_goals contradiction))
   | .node _ _ arms _ => do
     let mut nexts : Array (TSyntax `tactic) := #[]
     for (_, ts) in arms do
-      nexts := nexts.push (← `(tactic| next => $(← fwdTrees arity enum ctors ts):tactic))
+      nexts := nexts.push (← `(tactic| next => $(← fwdTrees arity enum dv ctors ts):tactic))
     `(tactic| (split at h; $[$nexts]*; all_goals contradiction))
 end
 
 mutual
 /-- (←) for rule `i`: in `(t₁ || … || tₙ) = true`, its tree's disjunct. -/
-partial def bwdTrees (arity : Name → Nat) (enum : Bool) (ts : List Tree) (i : Nat) :
+partial def bwdTrees (arity : Name → Nat) (enum : Bool) (dv : List Name) (ts : List Tree) (i : Nat) :
     TermElabM (TSyntax `tactic) := do
   let some j := ts.findIdx? (·.rules.contains i) | `(tactic| fail "DeriveTotal: rule not found")
-  let t ← bwdTree arity enum ts[j]! i
+  let t ← bwdTree arity enum dv ts[j]! i
   if ts.length == 1 then return t
-  `(tactic| ((try simp only [Bool.or_eq_true]); refine $(← disjPath j ts.length); $t:tactic))
+  `(tactic| (refine $(← disjPath j ts.length); $t:tactic))
 
-partial def bwdTree (arity : Name → Nat) (enum : Bool) (t : Tree) (i : Nat) : TermElabM (TSyntax `tactic) :=
+partial def bwdTree (arity : Name → Nat) (enum : Bool) (dv : List Name) (t : Tree) (i : Nat) : TermElabM (TSyntax `tactic) :=
   match t with
-  | .leaf _ st _ => bwdScript arity enum st
+  | .leaf _ st _ => bwdScript arity enum dv st
   | .node _ _ arms _ => do
     let some (_, ts) := arms.find? (fun (_, ts) => ts.any (·.rules.contains i))
       | `(tactic| fail "DeriveTotal: rule not found")
-    `(tactic| ((try dsimp only); $(← bwdTrees arity enum ts i):tactic))
+    `(tactic| ((try dsimp only); $(← bwdTrees arity enum dv ts i):tactic))
 end
 
 /-- The constructors an expression names. -/
@@ -564,6 +589,8 @@ def certMeasure (ms : Array Member) (cert : SizeChange.Cert) (f : Nat) : TermEla
     let mut t := ts[0]!
     for x in ts.extract 1 ts.size do t ← `($t + $x)
     return some t
+  | .scaled c r k =>
+    `($(Syntax.mkNumLit (toString k)) * $(← sz c[f]!) + $(Syntax.mkNumLit (toString r[f]!)))
   | .lex L =>
     let ts ← L[f]!.toArray.mapM fun | some p => sz p | none => `((0 : Nat))
     if ts.size == 1 then return some ts[0]! else
@@ -576,10 +603,12 @@ def certString (ms : Array Member) : SizeChange.Cert → String
   | .structural c => s!"structural on {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!}"
   | .single c => s!"well-founded, sizeOf {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!}"
   | .sum S => s!"well-founded, sum of sizeOf {(List.range ms.size).map fun f => S[f]!.map (ms[f]!.inputs[·]!)}"
+  | .scaled c r k => s!"well-founded, {k} * sizeOf {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!} + {r.toList}"
   | .lex L => s!"well-founded, lexicographic {(List.range ms.size).map fun f => L[f]!.map fun | some p => toString ms[f]!.inputs[p]! | none => "0"}"
 
 /-- The block's definitions, laws and instances, with the certificate `cert`. -/
-def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
+def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
+    (sums : Name → List (SizeSummary.Fact × Name) := fun _ => []) :
     TermElabM (Array (TSyntax `command)) := do
   let mut defs : Array (TSyntax `command) := #[]
   let mut laws : Array (TSyntax `command) := #[]
@@ -619,11 +648,28 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
     let items := m.rules.zipIdx.map fun (r, i) =>
       let r := freshen env i r
       (i, hoistChecks env m.inputs r.steps, r.outs)
+    -- the searches whose value a later recursive call takes, bounded by a size summary: decided
+    -- again, so the call's termination proof has the premise (`anyD`)
+    let mut dv : List Name := []
+    let mut sizeLemmas : List Name := []
+    for (_, steps, _) in items do
+      for (st, j) in steps.zipIdx do
+        let .SuchThat [(v, _)] (.NonRec (r, args)) _ := st | continue
+        unless (sums r).any fun (f, _) => f.ins.length == 1 && args[f.out]? == some (.Unknown v) do continue
+        let later := steps.drop (j + 1) |>.any fun
+          | .Check (.Rec _ as) _ | .Check (.MutRec _ as) _
+          | .SuchThat _ (.Rec _ as) _ | .SuchThat _ (.MutRec _ as) _ =>
+            as.any fun a => (varsInConstructorExpr a).contains v
+          | _ => false
+        if later then
+          dv := v :: dv
+          for (_, lem) in sums r do
+            unless sizeLemmas.contains lem do sizeLemmas := sizeLemmas ++ [lem]
     let trees := build env items
-    let body ← treesBody env m.enum kont trees
+    let body ← treesBody env m.enum dv kont trees
     let rel := mkIdent m.key.inductiveName
     let eqDef := mkIdent (totalName m.worker m.enum ++ `eq_def)
-    let fwd ← fwdTrees arity m.enum ctors trees
+    let fwd ← fwdTrees arity m.enum dv ctors trees
     let lawId := mkIdent (lawName m.worker m.enum)
     let mpId := mkIdent (mpName m.worker m.enum)
     let mprId := mkIdent (mprName m.worker m.enum)
@@ -641,7 +687,7 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
     -- (←): by structural recursion on the derivation, each constructor its rule's place in the tree
     let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
     for h : i in [:ctors.size] do
-      let t ← bwdTrees arity m.enum trees i
+      let t ← bwdTrees arity m.enum dv trees i
       -- the constructor's fields, those a rule draws named as its schedule names them (the binder's
       -- name, renamed apart as `_rN`), so that the drawn value's witness is the field
       let draws := (items[i]?.map (·.2.1)).getD [] |>.filterMap fun
@@ -680,7 +726,12 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
     -- the measures' decreases: a sum by `omega`, a tuple component by component
     -- (`subst_vars` first: a component equal by an equation is then the same term)
     let dec ← `(tactic| first | omega | (simp_all only [$[$specs:ident],*]; omega))
-    let decBy ← `(Lean.Parser.Termination.decreasingBy| decreasing_by all_goals (try subst_vars); all_goals first
+    -- (a search's value, bounded by its premise's size summary)
+    let mut haves : Array (TSyntax `tactic) := #[]
+    for lem in sizeLemmas do
+      haves := haves.push (← `(tactic| all_goals (try have := $(mkIdent lem) ‹_›)))
+    let sized ← if haves.isEmpty then `(tactic| skip) else `(tactic| ($[$haves]*))
+    let decBy ← `(Lean.Parser.Termination.decreasingBy| decreasing_by $sized:tactic; all_goals (try subst_vars); all_goals first
       | $dec:tactic
       | (apply Prod.Lex.left; $dec:tactic)
       | (apply Prod.Lex.right; first
@@ -735,6 +786,33 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
   let block (cs : Array (TSyntax `command)) : TermElabM (Array (TSyntax `command)) := do
     if cs.size > 1 then return #[← `(command| mutual $cs* end)] else return cs
   return (← block defs) ++ (← block laws) ++ (← block mprs) ++ iffs ++ insts
+
+/-- A `Decidable` instance for relation `rel` from a hand-written `DecOpt` complete and
+    refutation-complete at every size (`decidableOfDecOptAll`), if it has those laws and no
+    `Decidable` instance. -/
+def decOptDecidableCmd (rel : Name) : TermElabM (Option (TSyntax `command)) := do
+  let ii ← getConstInfoInduct rel
+  forallTelescopeReducing ii.type fun xs _ => do
+    let p := mkAppN (.const rel (ii.levelParams.map Level.param)) xs
+    if (← synthInstance? (mkApp (mkConst ``Decidable) p)).isSome then return none
+    let some _ ← (do
+        let _ ← synthInstance (← mkAppOptM `Specimen.Correctness.DecOptCompleteAll #[some p, none])
+        let _ ← synthInstance (← mkAppOptM `Specimen.Correctness.DecOptRefuteCompleteAll #[some p, none])
+        pure (some ())) <|> pure none | return none
+    let names := (List.range xs.size).toArray.map fun i => Name.mkSimple s!"a{i}"
+    let mut lctx ← getLCtx
+    for (x, n) in xs.zip names do lctx := lctx.setUserName x.fvarId! n
+    withLCtx lctx (← getLocalInstances) do
+      let mut bs : Array (TSyntax ``Lean.Parser.Term.bracketedBinder) := #[]
+      for (x, n) in xs.zip names do
+        let ty ← PrettyPrinter.delab (← inferType x)
+        if (← isClass? (← inferType x)).isSome then
+          bs := bs.push (← `(Lean.Parser.Term.bracketedBinderF| [$(mkIdent n) : $ty]))
+        else bs := bs.push (← `(Lean.Parser.Term.bracketedBinderF| {$(mkIdent n) : $ty}))
+      let call ← `(@$(mkIdent rel) $(names.map (mkIdent ·))*)
+      -- (by name: `Specimen.Correctness` is not imported here)
+      let dec := mkIdent `Specimen.Correctness.decidableOfDecOptAll
+      return some (← `(command| instance $bs:bracketedBinder* : Decidable $call := $dec _))
 
 partial def namedTelescope {α} (ty : Expr) (names : List Name) (k : Array Expr → TermElabM α)
     (acc : Array Expr := #[]) : TermElabM α := do
@@ -868,7 +946,26 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
   let names := ms.toList.map fun m => m!"{m.key.inductiveName}{m.key.outputIndices}"
   -- termination by size change, then the certificates Lean checks, cheapest first
   let depth := 2
-  let calls := blockCalls env ms depth
+  -- the size summaries of the relations searched with whose value a recursive call takes (their
+  -- lemmas proved first, `SizeSummary`)
+  let mut sumMap : Std.HashMap Name (List (SizeSummary.Fact × Name)) := {}
+  for m in ms do
+    for r in m.rules do
+      for (st, j) in r.steps.zipIdx do
+        let .SuchThat [(v, _)] (.NonRec (rel, _)) _ := st | continue
+        if sumMap.contains rel || rel == ``Eq then continue
+        let later := r.steps.drop (j + 1) |>.any fun
+          | .Check (.Rec _ as) _ | .Check (.MutRec _ as) _
+          | .SuchThat _ (.Rec _ as) _ | .SuchThat _ (.MutRec _ as) _ =>
+            as.any fun a => (varsInConstructorExpr a).contains v
+          | _ => false
+        unless later && (← liftTermElabM (isInductive rel)) do continue
+        sumMap := sumMap.insert rel (← SizeSummary.proveFacts rel)
+  let sums (r : Name) : List (SizeSummary.Fact × Name) := sumMap.getD r []
+  let env ← getEnv
+  let calls := blockCalls env ms depth fun r => (sums r).map (·.1)
+  -- (structural recursion on parts only: a search's value no larger is not one)
+  let partCalls := blockCalls env ms depth
   let arity := ms.map (·.inputs.length)
   let candidates : List SizeChange.Cert ← if calls.isEmpty then pure [.none] else do
     if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
@@ -881,9 +978,10 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
       return
     let singles := SizeChange.singles arity calls
     -- structural only on inputs of recursive types (the others have no `brecOn`)
-    let structural := singles.filter fun c =>
+    let structural := (SizeChange.singles arity partCalls).filter fun c =>
       (List.range ms.size).all fun f => ms[f]!.recInputs.getD c[f]! false
-    pure <| structural.map .structural ++ singles.map .single ++
+    let scaled := (SizeChange.scaledCerts arity calls).map fun (c, r, k) => SizeChange.Cert.scaled c r k
+    pure <| structural.map .structural ++ singles.map .single ++ scaled ++
       ((SizeChange.sumCert arity calls).map .sum).toList ++
       ((SizeChange.lexCert arity calls).map .lex).toList
   if candidates.isEmpty then
@@ -893,13 +991,19 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
   let errors (s : Command.State) := (s.messages.toList.filter (·.severity == .error)).length
   let mut why : Array String := #[]
   for cert in candidates do
-    let cmds ← liftTermElabM (blockCmds env ms cert)
+    let cmds ← liftTermElabM (blockCmds env ms cert sums)
     -- (`autoImplicit`: a universe-polymorphic relation's levels bind as the binders mention them)
     let opts (o : Options) : Options :=
       ((o.setBool `Elab.async false).setBool `autoImplicit true).setBool `relaxedAutoImplicit true
+    let t0 ← IO.monoMsNow
     withScope (fun sc => { sc with opts := opts sc.opts }) do
       for c in cmds do
+        let tc ← IO.monoMsNow
         try elabCommand c catch e => logError e.toMessageData
+        if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome && ms.size > 3 then
+          IO.eprintln s!"=== TIME {ms.size} members, {certString ms cert}: command {(← IO.monoMsNow) - tc} ms"
+    if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+      IO.eprintln s!"=== ATTEMPT {(ms.toList.take 2).map (·.key.inductiveName)} {certString ms cert}: {(← IO.monoMsNow) - t0} ms"
     let env' ← getEnv
     let ok := errors (← get) == errors saved && ms.all fun m =>
       env'.contains (ns ++ lawName m.worker m.enum) || env'.contains (lawName m.worker m.enum)
@@ -918,8 +1022,16 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
     let errs := ((← get).messages.toList.filter (·.severity == .error)).drop (errors saved)
     if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
       for e in errs do IO.eprintln s!"ERROR {e.pos}: {← e.data.toString}"
-    why := why ++ (← (errs.take 3).mapM (·.data.toString)).toArray
+    let msgs ← errs.mapM (·.data.toString)
+    why := why ++ (msgs.take 3).toArray
     set saved
+    -- a missing instance is missing, and a law's script fails, under every certificate (only a
+    -- termination proof, `omega`'s, depends on it)
+    let certFree (m : String) : Bool :=
+      m.startsWith "failed to synthesize" || m.startsWith "Tactic `rfl` failed" ||
+        m.startsWith "Tactic `contradiction` failed" || m.startsWith "Tactic failed on all goals" ||
+        m.startsWith "Tactic `assumption` failed"
+    if msgs.any certFree then break
   say m!"{names}: no total workers (Lean rejected every candidate: {("; ".intercalate why.toList).take 600})"
 
 end Specimen.DeriveTotal
