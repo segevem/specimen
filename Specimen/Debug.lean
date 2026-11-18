@@ -154,6 +154,11 @@ register_option specimen.emitTotal : Bool := {
 }
 
 /-- When true, `derive_mutual` reports, for each checker, whether it got a total worker, and why not. -/
+register_option specimen.matchTrees : Bool := {
+  defValue := false
+  descr := "join the derived checkers', enumerators' and generators' leading input matches into one `match` per input (the total workers' decision tree), the sort's combinator per arm, each size pool as today"
+}
+
 register_option specimen.totalMpStrong : Bool := {
   defValue := true
   descr := "prove the total workers' (→) laws by strong induction on the certificate's measure (`Nat.strongRecOn`, one theorem for the block), not as recursive theorems with `termination_by`"

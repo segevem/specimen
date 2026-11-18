@@ -927,6 +927,104 @@ private def producerListTerm (sort : DeriveSort) (xs : Array (TSyntax `term)) : 
   | some ts => `([$ts,*])
   | none => `(List.filterMap (fun o => o) [$xs,*])
 
+/-- A rule of a size pool, for `matchTreeBodies`: its constructor, schedule, and whether it recurses. -/
+private structure PoolRule where
+  ctor : Name
+  steps : List ScheduleStep
+  sort : ScheduleSort
+  isRec : Bool
+
+private instance : Inhabited PoolRule := ⟨{ ctor := .anonymous, steps := [], sort := .CheckerSchedule, isRec := false }⟩
+
+/-- What `matchTreeBodies` compiles a tree with. -/
+private structure TreeCtx where
+  deriveSort : DeriveSort
+  rules : Array PoolRule
+  compile : PoolRule → TermElabM (TSyntax `term)
+  trunc : PoolRule → TermElabM (Option Truncation)
+  combinator : Ident
+
+private def TreeCtx.leafRule (cx : TreeCtx) (i : Nat) (st : List ScheduleStep) (os : List ConstructorExpr) :
+    PoolRule :=
+  let r := cx.rules[i]!
+  let sort : ScheduleSort := match r.sort with
+    | .ProducerSchedule ps _ => .ProducerSchedule ps os
+    | other => other
+  { r with steps := st, sort }
+
+mutual
+/-- An arm's branches in a pool: its rules' (in the `size = 0` pool, the recursive ones' truncations). -/
+private partial def armItems (cx : TreeCtx) (base : Bool) (ts : List Specimen.DeriveTotal.Tree) :
+    TermElabM (Array (TSyntax `term) × Array Truncation) := do
+  let mut out : Array (TSyntax `term) := #[]
+  let mut tr : Array Truncation := #[]
+  for t in ts do
+    match t with
+    | Specimen.DeriveTotal.Tree.leaf i st os =>
+      let r := cx.leafRule i st os
+      if base && r.isRec then
+        -- (from the whole schedule: the truncation matches the conclusion itself)
+        -- (and without its input guard: the arm's match has decided it)
+        if let some t ← cx.trunc cx.rules[i]! then tr := tr.push { t with guard? := none }
+      else out := out.push (← cx.compile r)
+    | Specimen.DeriveTotal.Tree.node e' s' arms' wc' =>
+      let inner ← nodeTerm cx base e' s' arms' wc' #[]
+      out := out.push (← match cx.deriveSort with
+        | .Checker | .Theorem => `(fun (_ : Unit) => $inner)
+        | _ => enumeratorBranch inner)
+  return (out, tr)
+
+/-- A node: one `match` on its input, the combinator over each arm's branches and `extras`. -/
+private partial def nodeTerm (cx : TreeCtx) (base : Bool) (e : Explicit) (s : Name)
+    (arms : List (Pattern × List Specimen.DeriveTotal.Tree)) (wc : Bool)
+    (extras : Array (TSyntax `term)) : TermElabM (TSyntax `term) := do
+  let combinator := cx.combinator
+  let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+  for (p, ts) in arms do
+    let (out, tr) ← armItems cx base ts
+    -- (under input dispatch the list builder reads `some`/guarded branches; the arm's need no guard)
+    let some' (xs : Array (TSyntax `term)) : TermElabM (Array (TSyntax `term)) := do
+      if ← dispatching cx.deriveSort then xs.mapM fun x => `(some $x) else pure xs
+    let pool := (← some' out) ++ (← truncationPool cx.deriveSort tr) ++ (← some' extras)
+    alts := alts.push (← `(Lean.Parser.Term.matchAltExpr|
+      | $(← MExp.compilePattern e p) => $combinator $(← producerListTerm cx.deriveSort pool)))
+  if wc then
+    let ex ← if ← dispatching cx.deriveSort then extras.mapM fun x => `(some $x) else pure extras
+    alts := alts.push (← `(Lean.Parser.Term.matchAltExpr|
+      | _ => $combinator $(← producerListTerm cx.deriveSort ex)))
+  `(match $(mkIdent s):ident with $alts:matchAlt*)
+end
+
+/-- `specimen.matchTrees`: each size pool's body with the rules' leading input matches joined into one
+    `match` per input (`DeriveTotal.build`: the total workers' decision tree), the sort's combinator
+    over each arm's rules. An input reaches the rules whose patterns it matches, as the flat list's
+    rules would match or fail on it, so a checker answers, an enumerator enumerates and a generator
+    weighs as before; the `size = 0` pool keeps its truncation (each arm its recursive rules'
+    truncation branches, and the checker's and enumerator's unconditional failsafe in every arm and
+    the wildcard). `none` (the flat lists) when there is no single match to join at the top, or, for a
+    generator, when an arm nests one (a nested match's weight is not its matching rules'). -/
+private def matchTreeBodies (rules : Array PoolRule) (deriveSort : DeriveSort)
+    (compile : PoolRule → TermElabM (TSyntax `term))
+    (trunc : PoolRule → TermElabM (Option Truncation))
+    (failsafe? : Option (TSyntax `term)) :
+    TermElabM (Option (TSyntax `term × TSyntax `term)) := do
+  unless specimen.matchTrees.get (← getOptions) do return none
+  let env ← getEnv
+  let items := rules.toList.zipIdx.map fun (r, i) =>
+    let outs := match r.sort with | .ProducerSchedule _ conc => conc | _ => []
+    let fr := Specimen.DeriveTotal.freshen env i { ctor := r.ctor, steps := r.steps, outs }
+    (i, fr.steps, fr.outs)
+  let forest := Specimen.DeriveTotal.build env items
+  let [Specimen.DeriveTotal.Tree.node e s arms wildcard] := forest | return none
+  if deriveSort == .Generator &&
+      arms.any (fun (_, ts) => ts.any fun | Specimen.DeriveTotal.Tree.node .. => true | _ => false) then
+    return none
+  let cx : TreeCtx := { deriveSort, rules, compile, trunc, combinator := ← producerCombinator deriveSort }
+  let extras := match failsafe? with | some f => #[f] | none => #[]
+  let baseBody ← nodeTerm cx true e s arms wildcard extras
+  let inductiveBody ← nodeTerm cx false e s arms wildcard #[]
+  return some (baseBody, inductiveBody)
+
 /-- Produces an instance of a typeclass for a constrained producer (either `ArbitrarySizedSuchThat` or `EnumSizedSuchThat`).
     The arguments to this function are:
 
@@ -1619,6 +1717,32 @@ def compileInductiveSchedule (indSched : InductiveSchedule)
     let baseProducers ← producerListTerm key.deriveSort baseProducersWithFailsafe
     let allProducers := nonRecursiveProducers ++ recursiveProducers
     let inductiveProducers ← producerListTerm key.deriveSort allProducers
+    -- `specimen.matchTrees`: the rules' leading matches joined, in the flat lists' order
+    let poolRules : Array PoolRule := Id.run do
+      let mut nonRec := #[]
+      let mut recs := #[]
+      for (ctorName, (steps, sort)) in indSched.baseSchedules do
+        let st := rewriteSchedule steps
+        if scheduleUsesMutualCall st then recs := recs.push { ctor := ctorName, steps := st, sort, isRec := true }
+        else nonRec := nonRec.push { ctor := ctorName, steps := st, sort, isRec := false }
+      for (ctorName, (steps, sort)) in indSched.recSchedules do
+        recs := recs.push { ctor := ctorName, steps := rewriteSchedule steps, sort, isRec := true }
+      return nonRec ++ recs
+    let failsafe? ← do
+      if recursiveProducers.isEmpty then pure none else
+      match key.deriveSort with
+      | .Checker | .Theorem => pure (some (← `((fun (_ : Unit) => $failFn $(mkIdent ``Gen.outOfFuelError)))))
+      | .Enumerator =>
+        if Lean.Option.get (← getOptions) specimen.emitBasalt then pure none
+        else pure (some (← `($failFn $(mkIdent ``Gen.outOfFuelError))))
+      | .Generator => pure none
+    let bodies? ← matchTreeBodies poolRules key.deriveSort
+      (fun r => compileWeightedProducer (r.steps, r.sort) outputType key.deriveSort
+        freshFuelPrimeName freshSizePrimeName key.inductiveName
+        weightFnIdent modifierIdent r.ctor key.outputIndices (lookupCtorBadness r.ctor) r.isRec freshSize'
+        numBaseLit numRecLit)
+      (fun r => truncationBranch key.deriveSort r.steps outputType freshFuelPrimeName key.inductiveName)
+      failsafe?
     let argNames := (List.range allFVars.size).map (fun i => indSched.argNames.getD i (Name.mkSimple s!"arg_{i}"))
     let freshArgIdents : TSyntaxArray `term := argNames.toArray.map (fun n => Lean.mkIdent n)
     let freshenedOutputNames := outputIndicesNonSort.filterMap (fun i => argNames[i]?)
@@ -1632,6 +1756,7 @@ def compileInductiveSchedule (indSched : InductiveSchedule)
       baseProducers inductiveProducers
       key.inductiveName indLevels freshArgIdents freshenedOutputNames
       outputTypes producerSort (← getLCtx) globalName key.deriveSort (some paramInfo) requiredConstraints
+      (bodies?.map (·.1)) (bodies?.map (·.2))
 
 /-- Whether Lean can already synthesise the producer/checker instance for `key`, so the pipeline can
     skip deriving it.

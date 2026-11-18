@@ -268,6 +268,17 @@ def mkConstrainedProducerTypeClassInstance
             $matchExpr
           fun $freshSizeIdent => $innerFunctionIdent $fuelLit $freshSizeIdent $freshSizeIdent $outerParams*)
 
+/-- The combinator a size pool's branches are given to, for `deriveSort`: Basalt's `backtrack` for a
+    generator or enumerator under `specimen.emitBasalt`, else the sort's own. -/
+def producerCombinator (deriveSort : DeriveSort) : CoreM Ident := do
+  let emitBasalt := Lean.Option.get (← getOptions) specimen.emitBasalt
+  let useBasalt := emitBasalt && (deriveSort matches .Generator || deriveSort matches .Enumerator)
+  return if useBasalt then basaltBacktrackFn
+    else match deriveSort with
+    | .Generator => genBacktrackFn
+    | .Enumerator => enumerateFn
+    | .Checker | .Theorem => checkerBacktrackFn
+
 /-- Like `mkConstrainedProducerTypeClassInstance` but returns the function body and metadata
     separately, for use in `mutual def` blocks.
     Returns: (matchExpr, innerParams, returnType, outerParams, instanceMetadata) -/
@@ -279,7 +290,9 @@ def mkConstrainedProducerMutualPieces
   (topLevelLocalCtx : LocalContext) (globalDefName : Name)
   (deriveSort : DeriveSort)
   (precomputedParamInfo : Option (Array (Name × Expr × TSyntax `term)) := none)
-  (requiredTypeClasses : Option (Array Name) := none) :
+  (requiredTypeClasses : Option (Array Name) := none)
+  -- (the pools' bodies, in place of the combinator over their lists: `specimen.matchTrees`)
+  (baseBody? inductiveBody? : Option (TSyntax `term) := none) :
   TermElabM (TSyntax `command × TSyntax `command) := do
     -- Reuse the same computation as mkConstrainedProducerTypeClassInstance
     let freshSizeIdent := mkFreshAccessibleIdent topLevelLocalCtx `size
@@ -299,10 +312,16 @@ def mkConstrainedProducerMutualPieces
       | .Enumerator => enumerateFn
       | .Checker | .Theorem => checkerBacktrackFn
 
+    let baseBody ← match baseBody? with
+      | some b => pure b
+      | none => `($combinatorFn $baseGenerators)
+    let inductiveBody ← match inductiveBody? with
+      | some b => pure b
+      | none => `($combinatorFn $inductiveGenerators)
     let mut sizeCaseExprs := #[]
     sizeCaseExprs := sizeCaseExprs.push (← `(Term.matchAltExpr|
-      | $(mkIdent ``Nat.zero) => $combinatorFn $baseGenerators))
-    sizeCaseExprs := sizeCaseExprs.push (← `(Term.matchAltExpr| | $(mkIdent ``Nat.succ) $freshSize' => $combinatorFn $inductiveGenerators))
+      | $(mkIdent ``Nat.zero) => $baseBody))
+    sizeCaseExprs := sizeCaseExprs.push (← `(Term.matchAltExpr| | $(mkIdent ``Nat.succ) $freshSize' => $inductiveBody))
     let sizeMatchExpr ← mkMatchExpr sizeIdent sizeCaseExprs
 
     let mut fuelCaseExprs := #[]
