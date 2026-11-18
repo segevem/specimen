@@ -9,12 +9,14 @@ their callers, and the checkers that search with them, use; unlike a size-bounde
 
 namespace Specimen
 
-class EnumAny (α : Type) (P : α → Prop) where
+universe u
+
+class EnumAny (α : Type u) (P : α → Prop) where
   any : (α → Bool) → Bool
   any_iff : ∀ k, any k = true ↔ ∃ x, P x ∧ k x = true
 
 /-- Whether some value satisfies `P`. -/
-instance {α} {P : α → Prop} [EnumAny α P] : Decidable (∃ x, P x) :=
+instance {α : Type u} {P : α → Prop} [EnumAny α P] : Decidable (∃ x, P x) :=
   decidable_of_iff (EnumAny.any (P := P) (fun _ => true)) (by simp [EnumAny.any_iff])
 
 end Specimen
