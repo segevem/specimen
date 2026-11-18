@@ -77,7 +77,9 @@ def unsupported (block : List (Name × Bool)) : ScheduleStep → Option String
   | .Check _ false => some "a negated recursive check"
   | .SuchThat _ (.Rec f _) .Enumerator | .SuchThat _ (.MutRec f _) .Enumerator =>
     if block.contains (f, true) then none else some s!"searches with {f}, which has no total worker"
-  | .SuchThat [_] (.NonRec _) .Enumerator => none
+  | .SuchThat vs (.NonRec (_, args)) .Enumerator =>
+    if vs.all fun (v, _) => args.any fun | .Unknown u => u == v | _ => false then none
+    else some s!"chooses {vs.map (·.1)} inside an argument"
   | .SuchThat vs _ _ => some s!"chooses {vs.map (·.1)}"
   | .Unconstrained v .. => some s!"chooses {v}"
 
@@ -316,6 +318,53 @@ partial def build (env : Environment) : List (Nat × List ScheduleStep × List C
       .node e s (classes.map fun (q, mems) => (q, build env mems)) wildcard :: build env others
     | _ => .leaf i st os :: build env rest
 
+/-- A search's variables in the order of the relation's arguments: the order of its mode's outputs,
+    and of the tuple an `EnumAny` of several of them ranges over. -/
+def searchOrder (vs : List (Name × Option ConstructorExpr)) (args : List ConstructorExpr) :
+    List (Name × Option ConstructorExpr) :=
+  let pos (v : Name) : Nat := (args.findIdx? fun | .Unknown u => u == v | _ => false).getD 0
+  vs.mergeSort fun a b => pos a.1 ≤ pos b.1
+
+/-- The `k`th of `n` components of the right-nested tuple `p`. -/
+def projTerm (p : Term) (k n : Nat) : TermElabM Term := do
+  let mut t := p
+  for _ in [:k] do t ← `(Prod.snd $t)
+  if n > 1 && k < n - 1 then t ← `(Prod.fst $t)
+  return t
+
+/-- The tuple `(t₁, …, tₙ)`. -/
+def tupleTerm (ts : Array Term) : TermElabM Term := do
+  let some last := ts.back? | `(())
+  let mut t := last
+  for x in ts.pop.reverse do t ← `(($x, $t))
+  return t
+
+partial def substCE (τ : Name → Option ConstructorExpr) : ConstructorExpr → ConstructorExpr
+  | .Unknown u => (τ u).getD (.Unknown u)
+  | .Ctor c args => .Ctor c (args.map (substCE τ))
+  | .TyCtor c args => .TyCtor c (args.map (substCE τ))
+  | .FuncApp f args => .FuncApp f (args.map (substCE τ))
+  | e => e
+
+/-- The `k`th of `n` components of the right-nested tuple variable `p`, as an expression. -/
+def projCE (p : Name) (k n : Nat) : ConstructorExpr := Id.run do
+  let mut e : ConstructorExpr := .Unknown p
+  for _ in [:k] do e := .FuncApp ``Prod.snd [.Hole, .Hole, e]
+  if n > 1 && k < n - 1 then e := .FuncApp ``Prod.fst [.Hole, .Hole, e]
+  return e
+
+/-- `fun p => hyp`, the search's variables (in order) its components. -/
+def tupleProp (vs : List (Name × Option ConstructorExpr)) (hyp : HypothesisExpr) : TermElabM Term := do
+  let n := vs.length
+  let τ (u : Name) : Option ConstructorExpr := (vs.findIdx? (·.1 == u)).map fun k => projCE `p k n
+  let h ← hypTerm (hyp.1, hyp.2.map (substCE τ))
+  `(fun $(mkIdent `p):ident => $h)
+
+/-- `fun p => match p with | (v₁, …, vₙ) => body` over the search's variables, in order. -/
+def tupleLam (vs : List (Name × Option ConstructorExpr)) (body : Term) : TermElabM Term := do
+  let pat ← tupleTerm (vs.toArray.map fun (v, _) => mkIdent v)
+  `(fun $(mkIdent `p):ident => match $(mkIdent `p):ident with | $pat => $body)
+
 /-- A rule's remaining steps as a term; `kont` is an enumerator's continuation. -/
 def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (steps : List ScheduleStep)
     (outs : List ConstructorExpr) : TermElabM Term := do
@@ -340,8 +389,11 @@ def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (steps : List Sche
       | .SuchThat vs (.Rec f args) _ | .SuchThat vs (.MutRec f args) _ => do
         let as ← args.toArray.mapM ctorTerm
         `($(mkIdent (totalName f true)) $as* $(← lams vs body))
+      | .SuchThat [v] (.NonRec hyp) _ => do
+        `(@Specimen.EnumAny.any _ $(← lams [v] (← hypTerm hyp)) _ $(← lams [v] body))
       | .SuchThat vs (.NonRec hyp) _ => do
-        `(@Specimen.EnumAny.any _ $(← lams vs (← hypTerm hyp)) _ $(← lams vs body))
+        let vs := searchOrder vs hyp.2
+        `(@Specimen.EnumAny.any _ $(← tupleProp vs hyp) _ $(← tupleLam vs body))
       | _ => throwError "DeriveTotal: unsupported step"
   return body
 
@@ -386,6 +438,21 @@ def fwdScript (arity : Name → Nat) (enum : Bool) (ctor : Name) (steps : List S
     | .Check src _ =>
       ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := (Bool.and_eq_true _ _).mp h))
       ts := ts.push (← `(tactic| replace hr := $(← lawApp arity false src).mp hr))
+    | .SuchThat vs src@(.NonRec hyp) _ =>
+      if vs.length ≥ 2 then
+        -- one tuple, taken apart
+        let vs := (searchOrder vs hyp.2).map (·.1)
+        ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src).mp h))
+        let ps ← vs.toArray.mapM fun v => `(Lean.Parser.Tactic.rcasesPatLo| $(mkIdent v):ident)
+        ts := ts.push (← `(tactic| obtain ⟨p, hr, h⟩ := h))
+        ts := ts.push (← `(tactic| obtain ⟨$[$ps],*⟩ := p))
+        ts := ts.push (← `(tactic| try dsimp only at hr h))
+      else
+        ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src).mp h))
+        for (v, _) in vs do
+          ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, h⟩ := h))
+        ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := h))
+        ts := ts.push (← `(tactic| try dsimp only at h))
     | .SuchThat vs src _ =>
       ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src).mp h))
       for (v, _) in vs do
@@ -417,7 +484,10 @@ def bwdScript (arity : Name → Nat) (enum : Bool) (steps : List ScheduleStep) :
         refine (Bool.and_eq_true _ _).mpr ⟨$(← lawApp arity false src).mpr (by assumption), ?_⟩))
     | .SuchThat vs src _ =>
       let holes ← vs.toArray.mapM fun _ => `(_)
-      ts := ts.push (← `(tactic| refine $(← lawApp arity true src).mpr ⟨$[$holes],*, by assumption, ?_⟩))
+      if vs.length ≥ 2 && src matches .NonRec _ then
+        ts := ts.push (← `(tactic| refine $(← lawApp arity true src).mpr ⟨$(← tupleTerm holes), by assumption, ?_⟩))
+      else
+        ts := ts.push (← `(tactic| refine $(← lawApp arity true src).mpr ⟨$[$holes],*, by assumption, ?_⟩))
       ts := ts.push (← `(tactic| try dsimp only))
     | .Unconstrained .. => throwError "DeriveTotal: unsupported step"
   ts := ts.push (← `(tactic| try dsimp only))
@@ -569,11 +639,13 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
         for (o, _) in m.outputs do ts := ts.push (← `(tactic| obtain ⟨$(mkIdent o):ident, h⟩ := h))
         `(tactic| ($[$ts]* ; obtain ⟨hr, hk⟩ := h; cases hr; $[$nexts]*))
       else `(tactic| (cases h; $[$nexts]*))
+    -- (no simprocs: the scripts follow the body's shape, which they would simplify away)
     let proof ← `(tacticSeq|
-      rw [$eqDef:ident]
-      refine ⟨fun h => ?_, fun h => ?_⟩
-      next => $fwd:tactic
-      next => $bwd:tactic)
+      set_option simprocs false in
+      (rw [$eqDef:ident]
+       refine ⟨fun h => ?_, fun h => ?_⟩
+       next => $fwd:tactic
+       next => $bwd:tactic))
     match cert with
     | some c =>
       let x := mkIdent m.inputs[c[f]!]!
@@ -590,10 +662,28 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
       laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof))
     let ibs := m.binders
     if m.enum then
-      if let [(o, ty)] := m.outputs then
+      match m.outputs with
+      | [(o, ty)] =>
         insts := insts.push (← `(command| instance $ibs:bracketedBinder* :
             Specimen.EnumAny $ty (fun $(mkIdent o):ident => @$rel $args*) :=
           ⟨fun $kont => $w $ins* $kont, fun $kont => $lawId $ins* $kont⟩))
+      | _ =>
+        -- several outputs: a search over their tuple, in the order of the arguments
+        let n := m.outputs.length
+        let p := mkIdent `p
+        let mut tys : Term ← `($(m.outputs.getLast!.2))
+        for (_, ty) in m.outputs.dropLast.reverse do tys ← `($ty × $tys)
+        let mut pargs : Array Term := #[]
+        for a in m.args do
+          match m.outputs.findIdx? (·.1 == a) with
+          | some k => pargs := pargs.push (← projTerm p k n)
+          | none => pargs := pargs.push (mkIdent a)
+        let tup ← tupleTerm outs
+        insts := insts.push (← `(command| instance $ibs:bracketedBinder* :
+            Specimen.EnumAny $tys (fun $p:ident => @$rel $pargs*) :=
+          ⟨fun $kont => $w $ins* (fun $outs* => $kont $tup),
+           fun $kont => ($lawId $ins* (fun $outs* => $kont $tup)).trans
+             ⟨fun ⟨$outs,*, h₁, h₂⟩ => ⟨$tup, h₁, h₂⟩, fun ⟨$tup, h₁, h₂⟩ => ⟨$outs,*, h₁, h₂⟩⟩⟩))
     else
       insts := insts.push (← `(command| instance $ibs:bracketedBinder* : Decidable (@$rel $args*) :=
         decidable_of_iff _ ($lawId $ins*)))

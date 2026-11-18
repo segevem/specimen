@@ -125,6 +125,20 @@ derive_mutual checker (fun x l₁ l₂ => Both x l₁ l₂)
 
 #guard decide (Both 2 [1, 2] [2]) && !decide (Both 1 [1, 2] [2])
 
+/-! Several outputs: an enumerator of a map's entries, and a search for a pair. -/
+inductive Entry : KV → Nat → Nat → Prop where
+  | here (k v : Nat) (rest : List (Nat × Nat)) : Entry ⟨(k, v) :: rest⟩ k v
+  | there (k v : Nat) (kv : Nat × Nat) (rest : List (Nat × Nat)) : Entry ⟨rest⟩ k v → Entry ⟨kv :: rest⟩ k v
+
+derive_mutual enumerator (fun m => ∃ k v, Entry m k v)
+
+inductive SomeBig : KV → Prop where
+  | mk (m : KV) (k v : Nat) : Entry m k v → k < v → SomeBig m
+
+derive_mutual checker (fun m => SomeBig m)
+
+#guard decide (SomeBig ⟨[(5, 1), (2, 3)]⟩) && !decide (SomeBig ⟨[(5, 1), (4, 3)]⟩)
+
 /-! Fallback: a premise with a variable the conclusion does not determine. -/
 inductive IsSquare : Nat → Prop where
   | mk (k : Nat) : IsSquare (k * k)
@@ -140,7 +154,7 @@ run_cmd do
   let laws := env.constants.toList.filterMap fun (n, _) =>
     if n.getPrefix.getPrefix == `Suite.TotalBasic && (n.getString! == "dec_iff" || n.getString! == "any_iff")
     then some n else none
-  unless laws.length == 12 do throwError "expected 12 laws, got {laws}"
+  unless laws.length == 14 do throwError "expected 14 laws, got {laws}"
   for n in laws do
     let axs ← Lean.collectAxioms n
     unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do
