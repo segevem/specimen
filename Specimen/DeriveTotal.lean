@@ -439,9 +439,26 @@ def fwdScript (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctor : Name
     ts := ts.push (← `(tactic| refine ⟨$[$holes],*, ?_, h⟩))
   -- (`assumption` may fill a premise with another of the same shape, choosing a value wrongly:
   -- then a search over which hypothesis fills which premise)
+  -- (first with the values the rule searched for given by the constructor's binders' names, as the
+  -- rule names them, `x_rN`, where the script's `obtain`s keep them accessible)
+  let searched := steps.flatMap fun
+    | .SuchThat vs _ _ => vs.map (·.1)
+    | .Unconstrained v _ _ => [v]
+    | _ => []
+  let ci ← getConstInfoCtor ctor
+  let named ← forallTelescopeReducing ci.type fun xs _ => xs.toList.filterMapM fun x => do
+    let n ← x.fvarId!.getUserName
+    let v := Name.mkSimple s!"{n}_r{ri}"
+    if searched.contains v then
+      return some (← `(Lean.Parser.Term.namedArgument| ($(mkIdent n) := $(mkIdent v))))
+    return none
+  let app : Term := Syntax.mkApp (mkIdent ctor) (named.toArray.map fun a => ⟨a.raw⟩)
   ts := ts.push (← `(tactic| first
-    | (apply $(mkIdent ctor) <;> first | assumption | rfl)
-    | solve_by_elim only [$(mkIdent ctor):ident, rfl, *]))
+    | (apply $app <;> first | assumption | rfl)
+    | specimen_apply $(mkIdent ctor):ident
+    | solve_by_elim only [$(mkIdent ctor):ident, rfl, *]
+    -- (else the constructor applied, what is left an error that shows it)
+    | (apply $(mkIdent ctor) <;> try first | assumption | rfl)))
   let gs ← ts.mapM fun t => `(tactic| all_goals $t:tactic)
   `(tactic| ($[$gs]*))
 

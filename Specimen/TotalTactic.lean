@@ -37,6 +37,9 @@ syntax (name := specimenDite) "specimen_dite" : tactic
     let t := lhs.getArg! 3
     let e := lhs.getArg! 4
     let find (p : Expr) : MetaM (Option Expr) := do
+      -- (an equation the constructor's conclusion makes true: by `rfl`)
+      if let some (_, a, b) := p.eq? then
+        if ← withReducible (isDefEq a b) then return some (← mkEqRefl a)
       for d in ← getLCtx do
         if d.isImplementationDetail then continue
         if ← isDefEq d.type p then return some d.toExpr
@@ -101,5 +104,45 @@ syntax (name := specimenDiteAt) "specimen_dite" " at " ident : tactic
       let r ← g.replace h (← mkEqTrans (← mkEqSymm eq) (mkFVar h)) newTy
       return r.mvarId
     return [← side pos.mvarId pos.fvarId ``dif_pos t, ← side neg.mvarId neg.fvarId ``dif_neg e]
+
+/-- `C` applied, its premises filled from the hypotheses most constrained first: each time the
+    premise with the fewest hypotheses that fit it (an equation by `rfl` counts as one), so that one
+    with a single fit fixes the values the others mention before a premise that several fit is
+    filled. (`assumption` in order fills a premise of the same shape as another, `ValidEntityType ?x`,
+    with the hypothesis about the wrong value.) -/
+syntax (name := specimenApply) "specimen_apply " ident : tactic
+
+@[tactic specimenApply] def evalSpecimenApply : Tactic := fun stx => do
+  let c ← realizeGlobalConstNoOverloadWithInfo stx[1]
+  liftMetaTactic fun g => g.withContext do
+    let goals ← g.apply (← mkConstWithFreshMVarLevels c)
+    let fits (m : MVarId) : MetaM (List Expr) := m.withContext do
+      let ty ← instantiateMVars (← m.getType)
+      let mut out := []
+      if let some (_, a, b) := ty.eq? then
+        let s ← saveState
+        if ← isDefEq a b then out := [← mkEqRefl a]
+        s.restore
+      for d in ← getLCtx do
+        if d.isImplementationDetail then continue
+        let s ← saveState
+        if ← isDefEq d.type ty then out := out ++ [d.toExpr]
+        s.restore
+      return out
+    let mut pending := goals
+    for _ in [:goals.length + 1] do
+      pending ← pending.filterM fun m => return !(← m.isAssigned)
+      let props ← pending.filterM fun m => do return (← isProp (← m.getType))
+      if props.isEmpty then break
+      let mut best : Option (MVarId × List Expr) := none
+      for m in props do
+        let fs ← fits m
+        match best with
+        | some (_, bs) => if fs.length < bs.length then best := some (m, fs)
+        | none => best := some (m, fs)
+      let some (m, fs) := best | break
+      let some e := fs.head? | throwError "specimen_apply: no hypothesis fits{indentExpr (← m.getType)}"
+      unless ← isDefEq (mkMVar m) e do throwError "specimen_apply: could not assign"
+    pending.filterM fun m => return !(← m.isAssigned)
 
 end Specimen.TotalTactic
