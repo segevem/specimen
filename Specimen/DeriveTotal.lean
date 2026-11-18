@@ -40,6 +40,9 @@ open Schedules MExp
     enumerator. -/
 def totalName (w : Name) (enum : Bool) : Name := if enum then w ++ `any else w ++ `dec
 def lawName (w : Name) (enum : Bool) : Name := if enum then w ++ `any_iff else w ++ `dec_iff
+/-- The law's two directions: `mp` by recursion on the inputs, `mpr` on the derivation. -/
+def mpName (w : Name) (enum : Bool) : Name := if enum then w ++ `any_mp else w ++ `dec_mp
+def mprName (w : Name) (enum : Bool) : Name := if enum then w ++ `any_mpr else w ++ `dec_mpr
 
 /-- A constructor's schedule: its steps, their calls named by worker, and (an enumerator's) the
     outputs its conclusion produces. -/
@@ -451,12 +454,12 @@ partial def treeBody (env : Environment) (enum : Bool) (kont : Ident) : Tree →
     `(match $(mkIdent s):ident with $alts:matchAlt*)
 end
 
-/-- A call's law, applied to its explicit arguments (`arity f` of them). -/
+/-- A call's (→), as a function of its hypothesis: a callee of the block's `mp`, a search's law. -/
 def lawApp (arity : Name → Nat) (enum : Bool) : Source → TermElabM Term
   | .Rec f _ | .MutRec f _ => do
     let holes ← (List.range (arity f)).toArray.mapM fun _ => `(_)
-    `(($(mkIdent (lawName f enum)) $holes*))
-  | .NonRec _ => `((Specimen.EnumAny.any_iff _))
+    `(($(mkIdent (mpName f enum)) $holes*))
+  | .NonRec _ => `((Specimen.EnumAny.any_iff _).mp)
 
 /-- (→) for a rule's remaining steps, `h` its hypothesis: split it, then apply the constructor (an
     enumerator's conclusion outputs read off `h`, the continuation's acceptance). -/
@@ -469,24 +472,24 @@ def fwdScript (arity : Name → Nat) (enum : Bool) (ctor : Name) (steps : List S
       ts := ts.push (← `(tactic| (try split at h) <;> try contradiction))
     | .Check src _ =>
       ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := (Bool.and_eq_true _ _).mp h))
-      ts := ts.push (← `(tactic| replace hr := $(← lawApp arity false src).mp hr))
+      ts := ts.push (← `(tactic| replace hr := $(← lawApp arity false src) hr))
     | .SuchThat vs src@(.NonRec hyp) _ =>
       if vs.length ≥ 2 then
         -- one tuple, taken apart
         let vs := (searchOrder vs hyp.2).map (·.1)
-        ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src).mp h))
+        ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src) h))
         let ps ← vs.toArray.mapM fun v => `(Lean.Parser.Tactic.rcasesPatLo| $(mkIdent v):ident)
         ts := ts.push (← `(tactic| obtain ⟨p, hr, h⟩ := h))
         ts := ts.push (← `(tactic| obtain ⟨$[$ps],*⟩ := p))
         ts := ts.push (← `(tactic| try dsimp only at hr h))
       else
-        ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src).mp h))
+        ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src) h))
         for (v, _) in vs do
           ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, h⟩ := h))
         ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := h))
         ts := ts.push (← `(tactic| try dsimp only at h))
     | .SuchThat vs src _ =>
-      ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src).mp h))
+      ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src) h))
       for (v, _) in vs do
         ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, h⟩ := h))
       ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := h))
@@ -511,14 +514,20 @@ def bwdScript (arity : Name → Nat) (enum : Bool) (steps : List ScheduleStep) :
     | .Match .. => pure ()
     | .Check (.NonRec _) _ =>
       ts := ts.push (← `(tactic| try (split <;> try contradiction)))
-    | .Check src _ =>
+    | .Check (.Rec f _) _ | .Check (.MutRec f _) _ =>
+      -- the premise's derivation, a part of this one: the callee's `mpr`, by structural recursion
+      let holes ← (List.range (arity f)).toArray.mapM fun _ => `(_)
       ts := ts.push (← `(tactic|
-        refine (Bool.and_eq_true _ _).mpr ⟨by apply $(← lawApp arity false src).mpr; assumption, ?_⟩))
-    | .SuchThat vs src _ =>
+        refine (Bool.and_eq_true _ _).mpr ⟨$(mkIdent (mprName f false)) $holes* (by assumption), ?_⟩))
+    | .SuchThat vs (.Rec f _) _ | .SuchThat vs (.MutRec f _) _ =>
+      let holes ← (List.range (arity f + vs.length)).toArray.mapM fun _ => `(_)
+      ts := ts.push (← `(tactic| refine $(mkIdent (mprName f true)) $holes* (by assumption) ?_))
+      ts := ts.push (← `(tactic| try dsimp only))
+    | .SuchThat vs (.NonRec _) _ =>
       let holes ← vs.toArray.mapM fun _ => `(_)
       -- (the law's arguments from the goal, before the premise is looked for)
-      ts := ts.push (← `(tactic| apply $(← lawApp arity true src).mpr))
-      if vs.length ≥ 2 && src matches .NonRec _ then
+      ts := ts.push (← `(tactic| apply (Specimen.EnumAny.any_iff _).mpr))
+      if vs.length ≥ 2 then
         ts := ts.push (← `(tactic| refine ⟨$(← tupleTerm holes), by assumption, ?_⟩))
       else
         ts := ts.push (← `(tactic| refine ⟨$[$holes],*, by assumption, ?_⟩))
@@ -644,6 +653,8 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
     TermElabM (Array (TSyntax `command)) := do
   let mut defs : Array (TSyntax `command) := #[]
   let mut laws : Array (TSyntax `command) := #[]
+  let mut mprs : Array (TSyntax `command) := #[]
+  let mut iffs : Array (TSyntax `command) := #[]
   let mut insts : Array (TSyntax `command) := #[]
   -- the constructors' `sizeOf` equations, for the termination proofs
   let mut specs : Array Ident := #[]
@@ -683,31 +694,50 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
     let rel := mkIdent m.key.inductiveName
     let eqDef := mkIdent (totalName m.worker m.enum ++ `eq_def)
     let fwd ← fwdTrees arity m.enum ctors trees
-    -- (←): each constructor, its rule's place in the tree
-    let mut nexts : Array (TSyntax `tactic) := #[]
-    for i in [:ctors.size] do
-      nexts := nexts.push (← `(tactic| next => $(← bwdTrees arity m.enum trees i):tactic))
     let lawId := mkIdent (lawName m.worker m.enum)
-    let stmt ← if m.enum then do
+    let mpId := mkIdent (mpName m.worker m.enum)
+    let mprId := mkIdent (mprName m.worker m.enum)
+    let rhs ← if m.enum then do
         let mut rhs : Term ← `(@$rel $args* ∧ $kont $outs* = true)
         for (o, ty) in m.outputs.reverse do rhs ← `(Exists fun ($(mkIdent o) : $ty) => $rhs)
-        `($call = true ↔ $rhs)
-      else `($call = true ↔ @$rel $args*)
-    let bwd ← if m.enum then
-        let mut ts : Array (TSyntax `tactic) := #[]
-        for (o, _) in m.outputs do ts := ts.push (← `(tactic| obtain ⟨$(mkIdent o):ident, h⟩ := h))
-        `(tactic| ($[$ts]* ; obtain ⟨hr, hk⟩ := h; cases hr; $[$nexts]*))
-      else `(tactic| (cases h; $[$nexts]*))
+        pure rhs
+      else `(@$rel $args*)
     -- (no simprocs: the scripts follow the body's shape, which they would simplify away)
-    let proof ← `(tacticSeq|
+    let mpProof ← `(tacticSeq|
+      intro h
       set_option simprocs false in
-      (rw [$eqDef:ident]
-       refine ⟨fun h => ?_, fun h => ?_⟩
-       next => $fwd:tactic
-       next => $bwd:tactic))
+      (rw [$eqDef:ident] at h
+       $fwd:tactic))
+    -- (←): by structural recursion on the derivation, each constructor its rule's place in the tree
+    let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+    for h : i in [:ctors.size] do
+      let t ← bwdTrees arity m.enum trees i
+      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(mkIdent ctors[i]) .. => by
+        set_option simprocs false in
+        (rw [$eqDef:ident]
+         $t:tactic)))
+    let mut mprBs := bs
+    for (o, ty) in m.outputs do
+      mprBs := mprBs.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent o) : $ty)))
+    mprBs := mprBs.push (← `(Lean.Parser.Term.bracketedBinderF| (hr : @$rel $args*)))
+    if m.enum then
+      mprBs := mprBs.push (← `(Lean.Parser.Term.bracketedBinderF| (hk : $kont $outs* = true)))
+    let mprBody ← `(match hr with $alts:matchAlt*)
+    let recursive := !(cert matches .none)
+    let mpr ← if recursive then
+        `(command| theorem $mprId:ident $mprBs* : $call = true := $mprBody termination_by structural hr)
+      else `(command| theorem $mprId:ident $mprBs* : $call = true := $mprBody)
+    let iff ← if m.enum then
+        `(command| theorem $lawId:ident $bs* : $call = true ↔ $rhs :=
+          ⟨$mpId $ins* $kont, fun ⟨$outs,*, hr, hk⟩ => $mprId $ins* $kont $outs* hr hk⟩)
+      else `(command| theorem $lawId:ident $bs* : $call = true ↔ $rhs := ⟨$mpId $ins*, $mprId $ins*⟩)
+    iffs := iffs.push iff
+    mprs := mprs.push mpr
+    let stmt ← `($call = true → $rhs)
+    let proof := mpProof
     -- the measures' decreases: a sum by `omega`, a tuple component by component
-    let dec ← `(tactic| first | omega | (simp_all only [$[$specs:ident],*]; omega))
     -- (`subst_vars` first: a component equal by an equation is then the same term)
+    let dec ← `(tactic| first | omega | (simp_all only [$[$specs:ident],*]; omega))
     let decBy ← `(Lean.Parser.Termination.decreasingBy| decreasing_by all_goals (try subst_vars); all_goals first
       | $dec:tactic
       | (apply Prod.Lex.left; $dec:tactic)
@@ -720,19 +750,19 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
     | .structural c, _ =>
       let x := mkIdent m.inputs[c[f]!]!
       defs := defs.push (← `(command| def $w:ident $bs* : Bool := $body termination_by structural $x:ident))
-      laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof
+      laws := laws.push (← `(command| theorem $mpId:ident $bs* : $stmt := by $proof
           termination_by sizeOf $x:ident
           $decBy:decreasingBy))
     | _, some μ =>
       defs := defs.push (← `(command| def $w:ident $bs* : Bool := $body
           termination_by $μ:term
           $decBy:decreasingBy))
-      laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof
+      laws := laws.push (← `(command| theorem $mpId:ident $bs* : $stmt := by $proof
           termination_by $μ:term
           $decBy:decreasingBy))
     | _, none =>
       defs := defs.push (← `(command| def $w:ident $bs* : Bool := $body))
-      laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof))
+      laws := laws.push (← `(command| theorem $mpId:ident $bs* : $stmt := by $proof))
     let ibs := m.binders
     if m.enum then
       match m.outputs with
@@ -762,7 +792,7 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
         decidable_of_iff _ ($lawId $ins*)))
   let block (cs : Array (TSyntax `command)) : TermElabM (Array (TSyntax `command)) := do
     if cs.size > 1 then return #[← `(command| mutual $cs* end)] else return cs
-  return (← block defs) ++ (← block laws) ++ insts
+  return (← block defs) ++ (← block laws) ++ (← block mprs) ++ iffs ++ insts
 
 partial def namedTelescope {α} (ty : Expr) (names : List Name) (k : Array Expr → TermElabM α)
     (acc : Array Expr := #[]) : TermElabM α := do
