@@ -1687,8 +1687,10 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
     bounded, so the score is a bound. -/
 def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) :
     MetaM Bool := do
-  -- a proposition that is not a relation (`a < b`) is decided, not searched
-  unless ← isInductive depKey.inductiveName do return false
+  -- a proposition that is not a relation (`a < b`): checked, it is decided; searched (for `a` and
+  -- `b`), it is bounded only by a total instance
+  unless ← isInductive depKey.inductiveName do
+    return depKey.deriveSort == .Enumerator && !(← hasTotalInstance depKey)
   -- a mode in progress or chosen within a cycle: optimistically bounded, so that a cycle's
   -- members are bounded unless something outside the cycle makes them not (a greatest fixpoint;
   -- reading the cycle's own counts would let two members keep each other unbounded)
