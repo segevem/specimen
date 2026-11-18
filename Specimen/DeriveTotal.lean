@@ -466,7 +466,7 @@ def fwdScript (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctor : Name
     final step, the continuation, by `hk`). A check whose condition the simplifier has decided has no
     `if` left to split. -/
 def bwdScript (arity : Name → Nat) (enum : Bool) (dv : List Name) (steps : List ScheduleStep)
-    (bound : List Name := []) : TermElabM (TSyntax `tactic) := do
+    (bound : List Name := []) (ih : Bool := false) : TermElabM (TSyntax `tactic) := do
   let mut ts : Array (TSyntax `tactic) := #[]
   for step in steps do
     ts := ts.push (← `(tactic| try specimen_whnf))
@@ -477,11 +477,18 @@ def bwdScript (arity : Name → Nat) (enum : Bool) (dv : List Name) (steps : Lis
     | .Check (.Rec f _) _ | .Check (.MutRec f _) _ =>
       -- the premise's derivation, a part of this one: the callee's `mpr`, by structural recursion
       let holes ← (List.range (arity f)).toArray.mapM fun _ => `(_)
+      if ih then
+        -- (the premise's induction hypothesis, by the recursor: a hypothesis)
+        ts := ts.push (← `(tactic| refine (Bool.and_eq_true _ _).mpr ⟨by assumption, ?_⟩))
+      else
       ts := ts.push (← `(tactic|
         refine (Bool.and_eq_true _ _).mpr ⟨$(mkIdent (mprName f false)) $holes* (by assumption), ?_⟩))
     | .SuchThat vs (.Rec f _) _ | .SuchThat vs (.MutRec f _) _ =>
       let ins ← (List.range (arity f)).toArray.mapM fun _ => `(_)
       let holes := ins ++ (← vs.toArray.mapM fun (v, _) => if bound.contains v then `($(mkIdent v):ident) else `(_))
+      if ih then
+        ts := ts.push (← `(tactic| apply_assumption))
+      else
       ts := ts.push (← `(tactic| refine $(mkIdent (mprName f true)) $holes* (by assumption) ?_))
       ts := ts.push (← `(tactic| try specimen_whnf))
     | .SuchThat vs (.NonRec _) _ =>
@@ -555,21 +562,21 @@ end
 mutual
 /-- (←) for rule `i`: in `(t₁ || … || tₙ) = true`, its tree's disjunct. -/
 partial def bwdTrees (arity : Name → Nat) (enum : Bool) (dv : List Name) (ts : List Tree) (i : Nat)
-    (bound : List Name := []) :
+    (bound : List Name := []) (ih : Bool := false) :
     TermElabM (TSyntax `tactic) := do
   let some j := ts.findIdx? (·.rules.contains i) | `(tactic| fail "DeriveTotal: rule not found")
-  let t ← bwdTree arity enum dv ts[j]! i bound
+  let t ← bwdTree arity enum dv ts[j]! i bound ih
   if ts.length == 1 then return t
   `(tactic| (refine $(← disjPath j ts.length); $t:tactic))
 
 partial def bwdTree (arity : Name → Nat) (enum : Bool) (dv : List Name) (t : Tree) (i : Nat)
-    (bound : List Name := []) : TermElabM (TSyntax `tactic) :=
+    (bound : List Name := []) (ih : Bool := false) : TermElabM (TSyntax `tactic) :=
   match t with
-  | .leaf _ st _ => bwdScript arity enum dv st bound
+  | .leaf _ st _ => bwdScript arity enum dv st bound ih
   | .node _ _ arms _ => do
     let some (_, ts) := arms.find? (fun (_, ts) => ts.any (·.rules.contains i))
       | `(tactic| fail "DeriveTotal: rule not found")
-    `(tactic| ((try specimen_whnf); $(← bwdTrees arity enum dv ts i bound):tactic))
+    `(tactic| ((try specimen_whnf); $(← bwdTrees arity enum dv ts i bound ih):tactic))
 end
 
 /-- The constructors an expression names. -/
@@ -633,10 +640,42 @@ def certString (ms : Array Member) : SizeChange.Cert → String
   | .scaled c r k => s!"well-founded, {k} * sizeOf {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!} + {r.toList}"
   | .lex L => s!"well-founded, lexicographic {(List.range ms.size).map fun f => L[f]!.map fun | some p => toString ms[f]!.inputs[p]! | none => "0"}"
 
+/-- A member's (←) for one constructor, through the relations' recursor: the constructor's fields
+    named as its scripts name them (`none`: unnamed), and the script, with its premises' induction
+    hypotheses for the recursive calls. -/
+structure RecCase where
+  names : List (Option Name)
+  script : TSyntax `tactic
+  deriving Inhabited
+
+/-- A member's (←) by the recursor: what `mprByRec` needs of it. -/
+structure RecMpr where
+  rel : Name
+  enum : Bool
+  args : List Name
+  inputs : List Name
+  outputs : List Name
+  /-- The total worker (`w.dec`, `w.any`) and the (←) theorem's name. -/
+  total : Name
+  mpr : Name
+  kont : Ident
+  hk : Ident
+  cases : Array RecCase
+  deriving Inhabited
+
+/-- A block's commands: its definitions and (→) laws, its (←) laws by structural recursion, its
+    `iff`s and instances; and what its (←) laws by the recursor need. -/
+structure BlockCmds where
+  pre : Array (TSyntax `command)
+  mprs : Array (TSyntax `command)
+  post : Array (TSyntax `command)
+  recs : Array RecMpr
+
 /-- The block's definitions, laws and instances, with the certificate `cert`. -/
 def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
     (sums : Name → List (SizeSummary.Fact × Name) := fun _ => []) :
-    TermElabM (Array (TSyntax `command)) := do
+    TermElabM BlockCmds := do
+  let mut recs : Array RecMpr := #[]
   let mut defs : Array (TSyntax `command) := #[]
   let mut laws : Array (TSyntax `command) := #[]
   let mut mprs : Array (TSyntax `command) := #[]
@@ -713,6 +752,7 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
        $fwd:tactic))
     -- (←): by structural recursion on the derivation, each constructor its rule's place in the tree
     let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+    let mut cases : Array RecCase := #[]
     for h : i in [:ctors.size] do
       -- the constructor's fields, those a rule draws or searches for named as its schedule names
       -- them (the binder's name, renamed apart as `_rN`), so that the value's witness is the field
@@ -727,6 +767,11 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
         return draws.find? (·.toString == (n.appendAfter s!"_r{i}").toString)
       let pats ← named.mapM fun | some v => `($(mkIdent v):ident) | none => `(_)
       let t ← bwdTrees arity m.enum dv trees i (named.filterMap id)
+      let tIH ← bwdTrees arity m.enum dv trees i (named.filterMap id) (ih := true)
+      cases := cases.push { names := named, script := ← `(tactic|
+        set_option simprocs false in
+        (rw [$eqDef:ident]
+         $tIH:tactic)) }
       alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | @$(mkIdent ctors[i]) $(pats.toArray)* => by
         set_option simprocs false in
         (rw [$eqDef:ident]
@@ -748,6 +793,11 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
       else `(command| theorem $lawId:ident $bs* : $call = true ↔ $rhs := ⟨$mpId $ins*, $mprId $ins*⟩)
     iffs := iffs.push iff
     mprs := mprs.push mpr
+    let hkId : Ident := ⟨(← `(hk)).raw⟩
+    recs := recs.push
+      { rel := m.key.inductiveName, enum := m.enum, args := m.args, inputs := m.inputs,
+        outputs := m.outputs.map (·.1), total := totalName m.worker m.enum,
+        mpr := mprName m.worker m.enum, kont, hk := hkId, cases }
     let stmt ← `($call = true → $rhs)
     let proof := mpProof
     -- the measures' decreases: a sum by `omega`, a tuple component by component
@@ -819,7 +869,188 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
         decidable_of_iff _ ($lawId $ins*)))
   let block (cs : Array (TSyntax `command)) : TermElabM (Array (TSyntax `command)) := do
     if cs.size > 1 then return #[← `(command| mutual $cs* end)] else return cs
-  return (← block defs) ++ (← block laws) ++ (← block mprs) ++ iffs ++ insts
+  return { pre := (← block defs) ++ (← block laws), mprs := ← block mprs, post := iffs ++ insts, recs }
+
+/-- The block's (←) laws through its relations' recursor, when they are one mutual group: a motive
+    per relation (the conjunction of its members' statements), one theorem per constructor (its
+    scripts, a recursive premise's case its induction hypothesis), and each member's law the
+    recursor at those, projected. Unlike structural recursion on the derivation (`IndPredBelow`'s
+    matcher over the whole block), each constructor's proof stands alone. `base` names them. Returns
+    whether it applies (the theorems are added, or an error logged, only if so). -/
+def mprByRec (rd : Array RecMpr) (base : Name) : TermElabM Bool := do
+  let env ← getEnv
+  let ns ← getCurrNamespace
+  -- (the workers as declared, in the namespace; the new theorems there too)
+  let rd := rd.map fun m =>
+    { m with total := if env.contains (ns ++ m.total) then ns ++ m.total else m.total, mpr := ns ++ m.mpr }
+  let base := ns ++ base
+  let rels := rd.toList.map (·.rel) |>.eraseDups
+  let some r0 := rels.head? | return false
+  let ii ← getConstInfoInduct r0
+  let group := ii.all
+  unless rels.all group.contains do return false
+  let recName := r0 ++ `rec
+  let some (.recInfo ri) := env.find? recName | return false
+  -- (a worker with an instance its relation does not take, `[DecidableEq α]`: its law is not the
+  -- motive's to state)
+  for m in rd do
+    let some ci := env.find? m.total | return false
+    let inst ← forallTelescopeReducing ci.type fun xs _ =>
+      xs.anyM fun x => return (← x.fvarId!.getBinderInfo).isInstImplicit
+    if inst then return false
+  let lvls := ii.levelParams.map Level.param
+  let recLvls := if ri.levelParams.length > ii.levelParams.length then levelZero :: lvls else lvls
+  let constLvls (n : Name) : MetaM (List Level) := do
+    return (← getConstInfo n).levelParams.map Level.param
+  -- the motives, as definitions over the parameters
+  let motiveNames := (List.range group.length).map fun k => base ++ Name.mkSimple s!"mpr_motive_{k}"
+  forallBoundedTelescope ii.type ii.numParams fun params _ => do
+    let mut motVals : Array Expr := #[]
+    for (r, k) in group.zipIdx do
+      let rii ← getConstInfoInduct r
+      let rTy ← instantiateForall rii.type params
+      let mot ← forallTelescope rTy fun idx _ => do
+        let args := params ++ idx
+        let major := mkAppN (Lean.mkConst r lvls) args
+        withLocalDeclD `h major fun h => do
+          let mut stmts : Array Expr := #[]
+          for m in rd do
+            unless m.rel == r do continue
+            let ins := m.inputs.toArray.map fun n => args[m.args.idxOf n]!
+            let w := mkAppN (Lean.mkConst m.total (← constLvls m.total)) ins
+            if m.enum then
+              let kTy := (← whnf (← inferType w)).bindingDomain!
+              let outs := m.outputs.toArray.map fun n => args[m.args.idxOf n]!
+              stmts := stmts.push (← withLocalDeclD `kont kTy fun kont => do
+                let hk ← mkEq (mkAppN kont outs) (Lean.mkConst ``Bool.true)
+                let goal ← mkEq (mkApp w kont) (Lean.mkConst ``Bool.true)
+                mkForallFVars #[kont] (← mkArrow hk goal))
+            else
+              stmts := stmts.push (← mkEq w (Lean.mkConst ``Bool.true))
+          let conj ← if stmts.isEmpty then pure (Lean.mkConst ``True) else
+            stmts.pop.foldrM (fun a acc => mkAppM ``And #[a, acc]) stmts.back!
+          mkLambdaFVars (idx.push h) conj
+      motVals := motVals.push mot
+      let ty ← mkForallFVars params (← inferType mot)
+      let value ← mkLambdaFVars params mot
+      addDecl (.defnDecl
+        { name := motiveNames[k]!, levelParams := ii.levelParams, type := ty, value,
+          hints := .abbrev, safety := .safe })
+    -- the constructors' theorems, the recursor's minor premises
+    let motives := motiveNames.toArray.map fun n => mkAppN (Lean.mkConst n lvls) params
+    -- (the minor premises' types with the motives' values, so that they state the members' laws)
+    let recApp := mkAppN (Lean.mkConst recName recLvls) (params ++ motVals)
+    let recTy ← inferType recApp
+    -- (the minor premises' types mention only the parameters: proved outside the telescope)
+    let minorTys ← forallBoundedTelescope recTy ri.numMinors fun minors _ =>
+      minors.mapM fun x => do Core.betaReduce (← inferType x)
+    let minorNames ← do
+      let mut out : Array Name := #[]
+      let mut j := 0
+      for r in group do
+        let rii ← getConstInfoInduct r
+        let members := rd.filter (·.rel == r)
+        for h : ci in [:rii.ctors.length] do
+          let minorTy := minorTys[j]!
+          let name := base ++ Name.mkSimple s!"mpr_case_{j}"
+          let ctor ← getConstInfoCtor rii.ctors[ci]!
+          -- the fields as the scripts name them (the same names in every member's), then the
+          -- induction hypotheses
+          let nFields := ctor.numFields
+          -- (one induction hypothesis per field whose type is one of the group's relations)
+          let nIH ← forallTelescopeReducing ctor.type fun xs _ => do
+            let mut k := 0
+            for x in xs.extract ctor.numParams xs.size do
+              let t ← whnfR (← inferType x)
+              if let some c := t.getAppFn.constName? then
+                if group.contains c then k := k + 1
+            pure k
+          let nAll := nFields + nIH
+          let mut fieldNames : Array (Option Name) := Array.replicate nFields none
+          for m in members do
+            for (n, fi) in (m.cases[ci]?.map (·.names)).getD [] |>.zipIdx do
+              if let some v := n then fieldNames := fieldNames.set! fi (some v)
+          let mut intros : Array Term := #[]
+          for n in fieldNames do
+            intros := intros.push (← match n with
+              | some v => `($(mkIdent v):ident)
+              | none => `(_))
+          let mut ihs : Array Ident := #[]
+          for t in [:nAll - nFields] do
+            let ihn := mkIdent (Name.mkSimple s!"ih_{t}")
+            ihs := ihs.push ihn
+            intros := intros.push ihn
+          let mut tacs : Array (TSyntax `tactic) := #[]
+          unless intros.isEmpty do tacs := tacs.push (← `(tactic| intro $[$intros]*))
+          -- an induction hypothesis's conjuncts, each a hypothesis
+          for ihn in ihs do
+            tacs := tacs.push (← `(tactic| try (repeat' (obtain ⟨_, _⟩ := $ihn:ident))))
+            tacs := tacs.push (← `(tactic| (try simp only [and_imp] at $ihn:ident)))
+          if members.isEmpty then
+            tacs := tacs.push (← `(tactic| trivial))
+          else
+            let one (m : RecMpr) : TermElabM (TSyntax `tactic) := do
+              let some c := m.cases[ci]? | `(tactic| fail "no case")
+              if m.enum then `(tactic| (intro $(m.kont):ident $(m.hk):ident; $(c.script):tactic))
+              else pure c.script
+            if members.size == 1 then
+              tacs := tacs.push (← one members[0]!)
+            else
+              let holes ← members.mapM fun _ => `(?_)
+              tacs := tacs.push (← `(tactic| refine ⟨$[$holes],*⟩))
+              for m in members do
+                tacs := tacs.push (← `(tactic| next => $(← one m):tactic))
+          let mvar ← mkFreshExprSyntheticOpaqueMVar minorTy
+          let stx ← `(tactic| ($[$tacs]*))
+          Term.runTactic mvar.mvarId! stx .term
+          let val ← instantiateMVars mvar
+          let type ← mkForallFVars params minorTy
+          let value ← mkLambdaFVars params val
+          addDecl (.thmDecl { name, levelParams := ii.levelParams, type, value })
+          out := out.push name
+          j := j + 1
+      pure out
+    -- each member's law: the recursor, projected
+    for m in rd do
+      let rii ← getConstInfoInduct m.rel
+      let members := rd.filter (·.rel == m.rel)
+      let some p := members.findIdx? (·.mpr == m.mpr) | continue
+      let some (.recInfo rri) := env.find? (m.rel ++ `rec) | return false
+      let rTy ← instantiateForall rii.type params
+      forallTelescope rTy fun idx _ => do
+        let args := params ++ idx
+        let major := mkAppN (Lean.mkConst m.rel lvls) args
+        withLocalDeclD `hr major fun hr => do
+          let minors := minorNames.map fun n => mkAppN (Lean.mkConst n lvls) params
+          let mut e := mkAppN (Lean.mkConst (m.rel ++ `rec) recLvls) (params ++ motives ++ minors ++ idx ++ #[hr])
+          let _ := rri
+          -- the member's conjunct
+          let mut q := p
+          let mut c := members.size
+          while c > 1 do
+            if q == 0 then
+              e ← mkAppM ``And.left #[e]; c := 1
+            else
+              e ← mkAppM ``And.right #[e]; q := q - 1; c := c - 1
+          let ins := m.inputs.toArray.map fun n => args[m.args.idxOf n]!
+          let outs := m.outputs.toArray.map fun n => args[m.args.idxOf n]!
+          let pre := params.filter fun x => !ins.contains x && !outs.contains x
+          if m.enum then
+            let w := mkAppN (Lean.mkConst m.total (← constLvls m.total)) ins
+            let kTy := (← whnf (← inferType w)).bindingDomain!
+            withLocalDeclD `kont kTy fun kont => do
+              withLocalDeclD `hk (← mkEq (mkAppN kont outs) (Lean.mkConst ``Bool.true)) fun hk => do
+                let v := mkApp2 e kont hk
+                let xs := pre ++ ins ++ #[kont] ++ outs ++ #[hr, hk]
+                let type ← mkForallFVars xs (← inferType v)
+                let value ← mkLambdaFVars xs v
+                addDecl (.thmDecl { name := m.mpr, levelParams := ii.levelParams, type, value })
+          else
+            let xs := pre ++ ins ++ outs ++ #[hr]
+            let ty ← mkForallFVars xs (← mkEq (mkAppN (Lean.mkConst m.total (← constLvls m.total)) ins) (Lean.mkConst ``Bool.true))
+            let value ← mkLambdaFVars xs e
+            addDecl (.thmDecl { name := m.mpr, levelParams := ii.levelParams, type := ty, value })
+    return true
 
 /-- A `Decidable` instance for relation `rel` from a hand-written `DecOpt` complete and
     refutation-complete at every size (`decidableOfDecOptAll`), if it has those laws and no
@@ -1025,7 +1256,8 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
   let errors (s : Command.State) := (s.messages.toList.filter (·.severity == .error)).length
   let mut why : Array String := #[]
   for cert in candidates do
-    let cmds ← liftTermElabM (blockCmds env ms cert sums)
+    let blk ← liftTermElabM (blockCmds env ms cert sums)
+    let cmds := blk.pre ++ blk.mprs ++ blk.post
     -- (`autoImplicit`: a universe-polymorphic relation's levels bind as the binders mention them)
     let opts (o : Options) : Options :=
       ((o.setBool `Elab.async false).setBool `autoImplicit true).setBool `relaxedAutoImplicit true
@@ -1035,12 +1267,35 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
     let opts (o : Options) : Options :=
       if profile then ((opts o).setBool `profiler true).set `profiler.threshold (2000 : Nat) else opts o
     let nMsgs := (← get).messages.toList.length
+    let timed (tag : String) (k : CommandElabM Unit) : CommandElabM Unit := do
+      let tc ← IO.monoMsNow
+      k
+      if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome && ms.size > 1 then
+        IO.eprintln s!"=== TIME {ms.size} members, {certString ms cert}: {tag} {(← IO.monoMsNow) - tc} ms"
     withScope (fun sc => { sc with opts := opts sc.opts }) do
-      for c in cmds do
-        let tc ← IO.monoMsNow
-        try elabCommand c catch e => logError e.toMessageData
-        if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome && ms.size > 1 then
-          IO.eprintln s!"=== TIME {ms.size} members, {certString ms cert}: command {(← IO.monoMsNow) - tc} ms"
+      for c in blk.pre do
+        timed "command" do try elabCommand c catch e => logError e.toMessageData
+      -- (←): through the recursor when the block's relations are one mutual group, else by
+      -- structural recursion on the derivation
+      let recursive := !(cert matches .none)
+      let byRec ← IO.mkRef false
+      if recursive && specimen.totalByRecursor.get (← getOptions) then
+        timed "mpr-by-recursor" do
+          let s ← get
+          try
+            let ok ← liftTermElabM (mprByRec blk.recs (ms[0]!.worker ++ `total))
+            -- (an error logged, not thrown: the structural laws instead)
+            if ok && errors (← get) == errors s then byRec.set true else set s
+          catch e =>
+            if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+              IO.eprintln s!"=== RECURSOR FAILED: {(← e.toMessageData.toString).take 600}"
+            set s
+      let byRec ← byRec.get
+      unless byRec do
+        for c in blk.mprs do
+          timed "command" do try elabCommand c catch e => logError e.toMessageData
+      for c in blk.post do
+        timed "command" do try elabCommand c catch e => logError e.toMessageData
     if profile then
       for msg in (← get).messages.toList.drop nMsgs do
         let t ← msg.data.toString
