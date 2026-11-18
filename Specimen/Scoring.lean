@@ -1536,10 +1536,11 @@ def max (a b : CallLocality) : CallLocality := if a.toNat ≥ b.toNat then a els
 end CallLocality
 
 structure BudgetAwareScore where
-  /-- Under `specimen.emitTotal`, in a checker or enumerator: steps no finite search can take — a
-      value drawn unconstrained, or a search or check of a mode that is itself unbounded (by its own
-      score, or because its recursion is bounded by no input). Ranked first, so a mode gets a total
-      worker whenever some schedule allows one. Always `0` otherwise, leaving the order as it was. -/
+  /-- Under `specimen.emitTotal`, in a checker or enumerator: `1` if some step is one no finite search
+      can take — a value drawn unconstrained, or a search or check of a mode that is itself unbounded
+      (by its own score, or because its recursion is bounded by no input). Ranked first, so a mode
+      gets a total worker whenever some schedule allows one. Whether, not how many: among schedules
+      none of which is finite, the old order decides, as before. Always `0` otherwise. -/
   unbounded      : Nat := 0
   density        : Density := .Total
   /-- Steps that invent a value for a later check to confirm instead of deriving it. In a
@@ -1587,7 +1588,7 @@ instance : LT BudgetAwareScore := ltOfOrd
 instance : Scorable BudgetAwareScore where
   empty := {}
   combine a b :=
-    { unbounded := a.unbounded + b.unbounded
+    { unbounded := max a.unbounded b.unbounded
       density := Density.max a.density b.density
       fabrication := a.fabrication + b.fabrication
       selectivity := a.selectivity + b.selectivity
@@ -1597,7 +1598,7 @@ instance : Scorable BudgetAwareScore where
   isBetter a b := a < b
   bestOf scores := scores.foldl (fun acc s => if s < acc then s else acc) (scores.headD {})
   uncoveredPenalty := { density := .Partial, varDeps := 0 }
-  worst := { unbounded := 100, density := .Checking, fabrication := 100, selectivity := 100, locality := .SameIndExt, varDeps := 1000, inputCheckDeps := 100 }
+  worst := { unbounded := 1, density := .Checking, fabrication := 100, selectivity := 100, locality := .SameIndExt, varDeps := 1000, inputCheckDeps := 100 }
   badness s :=
     -- A weighted blend feeding the emitted weight buckets and widget colours; `Ord` above
     -- is what the search orders by. This approximates that order without refining it:
