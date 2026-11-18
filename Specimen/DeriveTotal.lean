@@ -177,15 +177,155 @@ def lams (vs : List (Name × Option ConstructorExpr)) (body : Term) : TermElabM 
       | none => `(fun $(mkIdent v):ident => $t)
   return t
 
-/-- A constructor's disjunct; `kont` is an enumerator's continuation. -/
-def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (r : Rule) : TermElabM Term := do
+/-! ### Renaming, for joining the rules' matches -/
+
+partial def renCE (σ : Name → Name) : ConstructorExpr → ConstructorExpr
+  | .Unknown u => .Unknown (σ u)
+  | .Ctor c args => .Ctor c (args.map (renCE σ))
+  | .TyCtor c args => .TyCtor c (args.map (renCE σ))
+  | .FuncApp f args => .FuncApp f (args.map (renCE σ))
+  | e => e
+
+partial def renPat (σ : Name → Name) : Pattern → Pattern
+  | .UnknownPattern u => .UnknownPattern (σ u)
+  | .CtorPattern c args => .CtorPattern c (args.map (renPat σ))
+  | p => p
+
+def renSrc (σ : Name → Name) : Source → Source
+  | .NonRec (n, args) => .NonRec (n, args.map (renCE σ))
+  | .Rec f args => .Rec f (args.map (renCE σ))
+  | .MutRec f args => .MutRec f (args.map (renCE σ))
+
+def renStep (σ : Name → Name) : ScheduleStep → ScheduleStep
+  | .Match e s p => .Match e (σ s) (renPat σ p)
+  | .Check src pol => .Check (renSrc σ src) pol
+  | .SuchThat vs src ps => .SuchThat (vs.map fun (v, t) => (σ v, t.map (renCE σ))) (renSrc σ src) ps
+  | .Unconstrained v src ps => .Unconstrained (σ v) (renSrc σ src) ps
+
+/-- The variables a rule's steps bind. -/
+def boundVars (env : Environment) (steps : List ScheduleStep) : List Name :=
+  steps.flatMap fun
+    | .Match _ _ p => (patDepths env p 0).map (·.1)
+    | .SuchThat vs _ _ => vs.map (·.1)
+    | .Unconstrained v _ _ => [v]
+    | _ => []
+
+/-- The rule `i` with the variables it binds renamed apart from every other rule's. -/
+def freshen (env : Environment) (i : Nat) (r : Rule) : Rule :=
+  let bound := boundVars env r.steps
+  let σ (n : Name) : Name := if bound.contains n then n.appendAfter s!"_r{i}" else n
+  { r with steps := r.steps.map (renStep σ), outs := r.outs.map (renCE σ) }
+
+/-- `q`'s variables as `p`'s, if the two patterns agree but for their variables' names. -/
+partial def alpha (env : Environment) : Pattern → Pattern → Option (List (Name × Name))
+  | .UnknownPattern a, .UnknownPattern b =>
+    if env.isConstructor a || env.isConstructor b then (if a == b then some [] else none)
+    else some [(b, a)]
+  | .CtorPattern c as, .CtorPattern d bs =>
+    if c == d && as.length == bs.length then
+      (as.zip bs).foldlM (fun acc (x, y) => (acc ++ ·) <$> alpha env x y) []
+    else none
+  | .LitPattern l, .LitPattern m => if l == m then some [] else none
+  | _, _ => none
+
+/-- Whether no value matches both patterns. -/
+partial def disjoint (env : Environment) : Pattern → Pattern → Bool
+  | .CtorPattern c as, .CtorPattern d bs => c != d || (as.zip bs).any fun (x, y) => disjoint env x y
+  | .LitPattern l, .LitPattern m => l != m
+  | .UnknownPattern a, .UnknownPattern b => env.isConstructor a && env.isConstructor b && a != b
+  | .UnknownPattern a, .CtorPattern d _ | .CtorPattern d _, .UnknownPattern a =>
+    env.isConstructor a && a != d
+  | _, _ => false
+
+/-- A pattern's head: a constructor and its arguments, or none for a variable (literals are heads of
+    an infinite type, never covered). -/
+def patHead (env : Environment) : Pattern → Option (Name × List Pattern)
+  | .CtorPattern c args => some (c, args)
+  | .UnknownPattern u => if env.isConstructor u then some (u, []) else none
+  | .LitPattern _ => some (`lit, [])
+
+/-- Whether a value matching `q` (all variables, `n` of them) can escape every row of `rows`: whether
+    a wildcard arm after them is reachable (Maranget's usefulness, for a vector of wildcards). -/
+partial def useful (env : Environment) (rows : List (List Pattern)) (n : Nat) : Bool :=
+  if n == 0 then rows.isEmpty else
+  let heads := rows.filterMap fun r => r.head? >>= patHead env
+  let sigma := heads.map (·.1) |>.eraseDups
+  let complete := match sigma.head? with
+    | some c => match env.find? c with
+      | some (.ctorInfo ci) => match env.find? ci.induct with
+        | some (.inductInfo ii) => ii.ctors.all sigma.contains
+        | _ => false
+      | _ => false
+    | none => false
+  if complete then
+    sigma.any fun c =>
+      let k := (heads.find? (·.1 == c)).map (·.2.length) |>.getD 0
+      let spec := rows.filterMap fun r => match r with
+        | p :: rest => match patHead env p with
+          | some (c', args) => if c' == c then some (args ++ rest) else none
+          | none => some ((List.replicate k (.UnknownPattern `_)) ++ rest)
+        | [] => none
+      useful env spec (k + n - 1)
+  else
+    let dflt := rows.filterMap fun r => match r with
+      | p :: rest => if (patHead env p).isNone then some rest else none
+      | [] => none
+    useful env dflt (n - 1)
+
+/-- Whether patterns cover their type (a wildcard after them is unreachable). -/
+def exhaustive (env : Environment) (ps : List Pattern) : Bool :=
+  !useful env (ps.map ([·])) 1
+
+/-- A worker's body as a decision tree: a rule's remaining steps, or one match on an input that the
+    rules it gathers all start with, its arms the rules with that pattern (up to renaming). -/
+inductive Tree where
+  | leaf (rule : Nat) (steps : List ScheduleStep) (outs : List ConstructorExpr)
+  | node (explicit : Explicit) (s : Name) (arms : List (Pattern × List Tree)) (wildcard : Bool)
+  deriving Inhabited
+
+partial def Tree.rules : Tree → List Nat
+  | .leaf i _ _ => [i]
+  | .node _ _ arms _ => arms.flatMap fun (_, ts) => ts.flatMap Tree.rules
+
+/-- Join the rules' leading matches: the rules that match one input first, with pairwise disjoint
+    patterns (up to renaming), share one match on it. -/
+partial def build (env : Environment) : List (Nat × List ScheduleStep × List ConstructorExpr) → List Tree
+  | [] => []
+  | items@((i, st, os) :: rest) =>
+    match st with
+    | .Match e s _ :: _ =>
+      let (grp, others) := items.partition fun (_, st', _) => match st' with
+        | .Match _ s' _ :: _ => s' == s
+        | _ => false
+      if grp.length < 2 then .leaf i st os :: build env rest else
+      let classes := grp.foldl (init := ([] : List (Pattern × List (Nat × List ScheduleStep × List ConstructorExpr))))
+        fun cls (j, st', os') => match st' with
+          | .Match _ _ p' :: tl =>
+            match cls.findIdx? (fun (q, _) => (alpha env q p').isSome) with
+            | some k =>
+              let (q, mems) := cls[k]!
+              let σl := (alpha env q p').get!
+              let σ (n : Name) : Name := (σl.lookup n).getD n
+              cls.set k (q, mems ++ [(j, tl.map (renStep σ), os'.map (renCE σ))])
+            | none => cls ++ [(p', [(j, tl, os')])]
+          | _ => cls
+      let pats := classes.map (·.1)
+      let disj := pats.zipIdx.all fun (p, a) => pats.zipIdx.all fun (q, b) => a == b || disjoint env p q
+      if !disj then .leaf i st os :: build env rest else
+      let wildcard := !(pats.length == 1 && irrefutableErased env pats[0]!) && !exhaustive env pats
+      .node e s (classes.map fun (q, mems) => (q, build env mems)) wildcard :: build env others
+    | _ => .leaf i st os :: build env rest
+
+/-- A rule's remaining steps as a term; `kont` is an enumerator's continuation. -/
+def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (steps : List ScheduleStep)
+    (outs : List ConstructorExpr) : TermElabM Term := do
   let mut body ← if enum then do
-      let os ← r.outs.toArray.mapM fun e => do
+      let os ← outs.toArray.mapM fun e => do
         let (stx, _) ← (mexpToTSyntax (constructorExprToMExp .allowImplicit e) .Checker).run #[]
         pure stx
       `($kont $os*)
     else `(true)
-  for step in r.steps.reverse do
+  for step in steps.reverse do
     body ← match step with
       | .Match explicit s p => do
         let lhs ← compilePattern explicit p
@@ -205,22 +345,49 @@ def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (r : Rule) : TermE
       | _ => throwError "DeriveTotal: unsupported step"
   return body
 
-/-- (→) for one disjunct, `h` its hypothesis: split it, then apply the constructor (an enumerator's
-    conclusion outputs read off `h`, the continuation's acceptance). -/
-def fwdScript (enum : Bool) (r : Rule) : TermElabM (TSyntax `tactic) := do
+mutual
+partial def treesBody (env : Environment) (enum : Bool) (kont : Ident) (ts : List Tree) : TermElabM Term := do
+  let mut acc : Option Term := none
+  for t in ts do
+    let d ← treeBody env enum kont t
+    acc := some (← match acc with
+      | none => `(($d))
+      | some a => `($a || ($d)))
+  match acc with
+  | some a => pure a
+  | none => `(false)
+
+partial def treeBody (env : Environment) (enum : Bool) (kont : Ident) : Tree → TermElabM Term
+  | .leaf _ st os => ruleBody env enum kont st os
+  | .node e s arms wildcard => do
+    let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+    for (p, ts) in arms do
+      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(← compilePattern e p) => $(← treesBody env enum kont ts)))
+    if wildcard then alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => false))
+    `(match $(mkIdent s):ident with $alts:matchAlt*)
+end
+
+/-- A call's law, applied to its explicit arguments (`arity f` of them). -/
+def lawApp (arity : Name → Nat) (enum : Bool) : Source → TermElabM Term
+  | .Rec f _ | .MutRec f _ => do
+    let holes ← (List.range (arity f)).toArray.mapM fun _ => `(_)
+    `(($(mkIdent (lawName f enum)) $holes*))
+  | .NonRec _ => `((Specimen.EnumAny.any_iff _))
+
+/-- (→) for a rule's remaining steps, `h` its hypothesis: split it, then apply the constructor (an
+    enumerator's conclusion outputs read off `h`, the continuation's acceptance). -/
+def fwdScript (arity : Name → Nat) (enum : Bool) (ctor : Name) (steps : List ScheduleStep)
+    (outs : List ConstructorExpr) : TermElabM (TSyntax `tactic) := do
   let mut ts : Array (TSyntax `tactic) := #[]
-  for step in r.steps do
+  for step in steps do
     match step with
     | .Match .. | .Check (.NonRec _) _ =>
       ts := ts.push (← `(tactic| (try split at h) <;> try contradiction))
-    | .Check (.Rec f _) _ | .Check (.MutRec f _) _ =>
+    | .Check src _ =>
       ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := (Bool.and_eq_true _ _).mp h))
-      ts := ts.push (← `(tactic| rw [$(mkIdent (lawName f false)):ident] at hr))
+      ts := ts.push (← `(tactic| replace hr := $(← lawApp arity false src).mp hr))
     | .SuchThat vs src _ =>
-      let law := match src with
-        | .Rec f _ | .MutRec f _ => mkIdent (lawName f true)
-        | .NonRec _ => mkIdent ``Specimen.EnumAny.any_iff
-      ts := ts.push (← `(tactic| rw [$law:ident] at h))
+      ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src).mp h))
       for (v, _) in vs do
         ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, h⟩ := h))
       ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := h))
@@ -228,32 +395,29 @@ def fwdScript (enum : Bool) (r : Rule) : TermElabM (TSyntax `tactic) := do
     | .Unconstrained .. => throwError "DeriveTotal: unsupported step"
   ts := ts.push (← `(tactic| subst_vars))
   if enum then
-    let holes ← r.outs.toArray.mapM fun _ => `(_)
+    let holes ← outs.toArray.mapM fun _ => `(_)
     ts := ts.push (← `(tactic| refine ⟨$[$holes],*, ?_, h⟩))
-  ts := ts.push (← `(tactic| apply $(mkIdent r.ctor) <;> first | assumption | rfl))
+  ts := ts.push (← `(tactic| apply $(mkIdent ctor) <;> first | assumption | rfl))
   let gs ← ts.mapM fun t => `(tactic| all_goals $t:tactic)
   `(tactic| ($[$gs]*))
 
-/-- (←) for one constructor, its disjunct chosen: discharge its steps by the constructor's premises
-    (an enumerator's final step, the continuation, by `hk`). -/
-def bwdScript (enum : Bool) (r : Rule) : TermElabM (TSyntax `tactic) := do
+/-- (←) for a rule's remaining steps: discharge them by the constructor's premises (an enumerator's
+    final step, the continuation, by `hk`). A check whose condition the simplifier has decided has no
+    `if` left to split. -/
+def bwdScript (arity : Name → Nat) (enum : Bool) (steps : List ScheduleStep) : TermElabM (TSyntax `tactic) := do
   let mut ts : Array (TSyntax `tactic) := #[]
-  for step in r.steps do
+  for step in steps do
     ts := ts.push (← `(tactic| try dsimp only))
     match step with
     | .Match .. => pure ()
     | .Check (.NonRec _) _ =>
-      ts := ts.push (← `(tactic| split <;> try contradiction))
-    | .Check (.Rec f _) _ | .Check (.MutRec f _) _ =>
+      ts := ts.push (← `(tactic| try (split <;> try contradiction)))
+    | .Check src _ =>
       ts := ts.push (← `(tactic|
-        refine (Bool.and_eq_true _ _).mpr ⟨by rw [$(mkIdent (lawName f false)):ident]; assumption, ?_⟩))
+        refine (Bool.and_eq_true _ _).mpr ⟨$(← lawApp arity false src).mpr (by assumption), ?_⟩))
     | .SuchThat vs src _ =>
-      let law := match src with
-        | .Rec f _ | .MutRec f _ => mkIdent (lawName f true)
-        | .NonRec _ => mkIdent ``Specimen.EnumAny.any_iff
-      ts := ts.push (← `(tactic| rw [$law:ident]))
       let holes ← vs.toArray.mapM fun _ => `(_)
-      ts := ts.push (← `(tactic| refine ⟨$[$holes],*, by assumption, ?_⟩))
+      ts := ts.push (← `(tactic| refine $(← lawApp arity true src).mpr ⟨$[$holes],*, by assumption, ?_⟩))
       ts := ts.push (← `(tactic| try dsimp only))
     | .Unconstrained .. => throwError "DeriveTotal: unsupported step"
   ts := ts.push (← `(tactic| try dsimp only))
@@ -270,6 +434,49 @@ partial def disjPath (i n : Nat) : TermElabM Term := do
   else if i == n - 1 then `(Or.inr ?_)
   else `(Or.inl $(← disjPath i (n - 1)))
 
+mutual
+/-- (→) for `h : (t₁ || … || tₙ) = true`. -/
+partial def fwdTrees (arity : Name → Nat) (enum : Bool) (ctors : Array Name) (ts : List Tree) :
+    TermElabM (TSyntax `tactic) := do
+  match ts with
+  | [t] => fwdTree arity enum ctors t
+  | _ =>
+    let rec orSplit : List Tree → TermElabM (TSyntax `tactic)
+      | [] => `(tactic| contradiction)
+      | [t] => fwdTree arity enum ctors t
+      | t :: rest => do
+        `(tactic| (rcases h with h | h
+                   next => $(← orSplit rest):tactic
+                   next => $(← fwdTree arity enum ctors t):tactic))
+    `(tactic| (simp only [Bool.or_eq_true] at h; $(← orSplit ts.reverse):tactic))
+
+partial def fwdTree (arity : Name → Nat) (enum : Bool) (ctors : Array Name) : Tree → TermElabM (TSyntax `tactic)
+  | .leaf i st os => fwdScript arity enum ctors[i]! st os
+  | .node _ _ arms _ => do
+    let mut nexts : Array (TSyntax `tactic) := #[]
+    for (_, ts) in arms do
+      nexts := nexts.push (← `(tactic| next => $(← fwdTrees arity enum ctors ts):tactic))
+    `(tactic| (split at h; $[$nexts]*; all_goals contradiction))
+end
+
+mutual
+/-- (←) for rule `i`: in `(t₁ || … || tₙ) = true`, its tree's disjunct. -/
+partial def bwdTrees (arity : Name → Nat) (enum : Bool) (ts : List Tree) (i : Nat) :
+    TermElabM (TSyntax `tactic) := do
+  let some j := ts.findIdx? (·.rules.contains i) | `(tactic| fail "DeriveTotal: rule not found")
+  let t ← bwdTree arity enum ts[j]! i
+  if ts.length == 1 then return t
+  `(tactic| (simp only [Bool.or_eq_true]; refine $(← disjPath j ts.length); $t:tactic))
+
+partial def bwdTree (arity : Name → Nat) (enum : Bool) (t : Tree) (i : Nat) : TermElabM (TSyntax `tactic) :=
+  match t with
+  | .leaf _ st _ => bwdScript arity enum st
+  | .node _ _ arms _ => do
+    let some (_, ts) := arms.find? (fun (_, ts) => ts.any (·.rules.contains i))
+      | `(tactic| fail "DeriveTotal: rule not found")
+    `(tactic| (try dsimp only; $(← bwdTrees arity enum ts i):tactic))
+end
+
 /-- The constructors an expression names. -/
 partial def exprCtors : ConstructorExpr → List Name
   | .Ctor c args => c :: args.flatMap exprCtors
@@ -281,6 +488,27 @@ partial def patCtors : Pattern → List Name
   | .UnknownPattern u => [u]
   | .CtorPattern c args => c :: args.flatMap patCtors
   | .LitPattern _ => []
+
+/-- Decidable checks moved before the recursive checks and searches that precede them, where what
+    they check is bound by then: a failing check then stops the rule before its recursion. Matches
+    and checks keep their order. -/
+def hoistChecks (env : Environment) (inputs : List Name) (steps : List ScheduleStep) : List ScheduleStep := Id.run do
+  let mut out : Array ScheduleStep := #[]
+  for step in steps do
+    match step with
+    | .Check (.NonRec (_, args)) _ =>
+      let vs := args.flatMap varsInConstructorExpr
+      let mut floor := 0
+      for h : k in [:out.size] do
+        match out[k] with
+        | .Match .. | .Check (.NonRec _) _ => floor := k + 1
+        | _ => pure ()
+      let mut p := floor
+      while p < out.size && !(vs.all fun v => inputs.contains v || (boundVars env (out.extract 0 p).toList).contains v) do
+        p := p + 1
+      out := ((out.extract 0 p).push step) ++ out.extract p out.size
+    | _ => out := out.push step
+  return out.toList
 
 /-- The block's definitions, laws and instances, with the certificate `cert` (structural, or `wf`). -/
 def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)) (wf : Bool := false) :
@@ -301,6 +529,9 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
         for c in cs do
           let n := c ++ `sizeOf_spec
           if env.contains n && !specs.any (·.getId == n) then specs := specs.push (mkIdent n)
+  let arity (w : Name) : Nat := match ms.find? (·.worker == w) with
+    | some m => m.inputs.length + (if m.enum then 1 else 0)
+    | none => 0
   let kont := mkIdent `kont
   for h : f in [:ms.size] do
     let m := ms[f]
@@ -314,27 +545,19 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
     let kb ← `(Lean.Parser.Term.bracketedBinderF| ($kont : $kty))
     let bs := if m.enum then m.binders.push kb else m.binders
     let call : Term ← if m.enum then `($w $ins* $kont) else `($w $ins*)
-    let n := m.rules.length
-    let mut disj : Term ← `(false)
-    for h : i in [:n] do
-      let d ← ruleBody env m.enum kont m.rules[i]
-      disj ← if i == 0 then `(($d)) else `($disj || ($d))
+    let ctors := m.rules.toArray.map (·.ctor)
+    let items := m.rules.zipIdx.map fun (r, i) =>
+      let r := freshen env i r
+      (i, hoistChecks env m.inputs r.steps, r.outs)
+    let trees := build env items
+    let body ← treesBody env m.enum kont trees
     let rel := mkIdent m.key.inductiveName
     let eqDef := mkIdent (totalName m.worker m.enum ++ `eq_def)
-    -- (→): split the disjunction, then each disjunct
-    -- (the disjunctions are `hd`, the disjunct `h`: a `split at h` can reorder the context, and the
-    -- leaves' `h` must not find a shadowed disjunction)
-    let mut fwd : TSyntax `tactic ← fwdScript m.enum m.rules[0]!
-    for h : i in [1:n] do
-      let t ← fwdScript m.enum m.rules[i]
-      fwd ← if i == 1 then `(tactic| exact Or.elim hd (fun h => by $fwd:tactic) (fun h => by $t:tactic))
-        else `(tactic| exact Or.elim hd (fun hd => by $fwd:tactic) (fun h => by $t:tactic))
-    -- (←): each constructor, its disjunct
+    let fwd ← fwdTrees arity m.enum ctors trees
+    -- (←): each constructor, its rule's place in the tree
     let mut nexts : Array (TSyntax `tactic) := #[]
-    for h : i in [:n] do
-      let path ← disjPath i n
-      let t ← bwdScript m.enum m.rules[i]
-      nexts := nexts.push (← `(tactic| next => (refine $path; $t:tactic)))
+    for i in [:ctors.size] do
+      nexts := nexts.push (← `(tactic| next => $(← bwdTrees arity m.enum trees i):tactic))
     let lawId := mkIdent (lawName m.worker m.enum)
     let stmt ← if m.enum then do
         let mut rhs : Term ← `(@$rel $args* ∧ $kont $outs* = true)
@@ -346,27 +569,24 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
         for (o, _) in m.outputs do ts := ts.push (← `(tactic| obtain ⟨$(mkIdent o):ident, h⟩ := h))
         `(tactic| ($[$ts]* ; obtain ⟨hr, hk⟩ := h; cases hr; $[$nexts]*))
       else `(tactic| (cases h; $[$nexts]*))
-    let split ← if n == 1 then `(tactic| refine ⟨fun h => ?_, fun h => ?_⟩)
-      else `(tactic| refine ⟨fun hd => ?_, fun h => ?_⟩)
     let proof ← `(tacticSeq|
       rw [$eqDef:ident]
-      try simp only [Bool.or_eq_true]
-      $split:tactic
+      refine ⟨fun h => ?_, fun h => ?_⟩
       next => $fwd:tactic
       next => $bwd:tactic)
     match cert with
     | some c =>
       let x := mkIdent m.inputs[c[f]!]!
       defs := defs.push (← if wf then
-          `(command| def $w:ident $bs* : Bool := $disj
+          `(command| def $w:ident $bs* : Bool := $body
               termination_by sizeOf $x:ident
               decreasing_by all_goals first | (simp_all only [$[$specs:ident],*]; omega) | decreasing_tactic)
-        else `(command| def $w:ident $bs* : Bool := $disj termination_by structural $x:ident))
+        else `(command| def $w:ident $bs* : Bool := $body termination_by structural $x:ident))
       laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof
           termination_by sizeOf $x:ident
           decreasing_by all_goals first | (simp_all only [$[$specs:ident],*]; omega) | decreasing_tactic))
     | none =>
-      defs := defs.push (← `(command| def $w:ident $bs* : Bool := $disj))
+      defs := defs.push (← `(command| def $w:ident $bs* : Bool := $body))
       laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof))
     let ibs := m.binders
     if m.enum then
@@ -495,12 +715,17 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
     let ok := errors (← get) == errors saved && ms.all fun m =>
       env'.contains (ns ++ lawName m.worker m.enum) || env'.contains (lawName m.worker m.enum)
     if ok then
+      if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+        IO.eprintln s!"=== ACCEPTED {ms.toList.map (·.key.inductiveName)}"
+        for c in cmds do
+          IO.eprintln (← liftCoreM <| PrettyPrinter.ppCommand c).pretty
       let how := match cert with
         | some c => m!"{if wf then "well-founded, sizeOf" else "structural"} on {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!}"
         | none => m!"not recursive"
       say m!"{names}: total ({how})"
       return
     if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+      IO.eprintln s!"=== REJECTED {ms.toList.map (·.key.inductiveName)}"
       for c in cmds do
         let pp ← liftCoreM <| PrettyPrinter.ppCommand c
         IO.eprintln pp.pretty
