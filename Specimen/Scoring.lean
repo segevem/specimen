@@ -1681,13 +1681,18 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
         if let some n := sched.argNames[i]? then out := out ++ [n]
     return out
 
+/-- `unboundedDep`'s answers for derived modes, by the derivation they come from (its key, and when it
+    was derived, which a re-derivation changes). -/
+initialize unboundedCache : IO.Ref (Std.HashMap (SpecKey × Nat) Bool) ← IO.mkRef {}
+
 /-- Whether a step searches or checks a mode no finite search covers (`BudgetAwareScore.unbounded`):
     its own score says so, or its recursion on itself does not terminate by size change on its
     inputs (`SizeChange.selfTerminates`, the analysis behind the total workers), or it is a search
     with an instance of its own that is not total. A mode not derived yet, or in progress, counts as
     bounded, so the score is a bound. -/
 partial def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey)
-    (fuel : Nat := 4) : MetaM Bool := do
+    (fuel : Nat := 6) : MetaM Bool := do
+  let _ := depUnbounded
   -- a proposition that is not a relation (`a < b`): checked, it is decided; searched (for `a` and
   -- `b`), it is bounded only by a total instance
   unless ← isInductive depKey.inductiveName do
@@ -1698,25 +1703,36 @@ partial def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap Spec
     -- an instance of its own: a check is a finite computation; a search, only if it is total
     if s.alreadyExists then
       return depKey.deriveSort == .Enumerator && !(← hasTotalInstance depKey)
-    if provisional then
-      -- chosen within a cycle: what the cycle propagates is not read (two members would keep each
-      -- other unbounded: a greatest fixpoint), but its own causes are — a value it draws, or a mode
-      -- outside the cycle it needs that is unbounded, or its recursion
-      if fuel == 0 then return false
-      for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
-        for st in steps do
-          match st with
-          | .Unconstrained .. => return true
+    -- Read off the schedules, not the score: a total worker needs every constructor finite, while a
+    -- score keeps, per leaf of the input patterns, the best constructor covering it. Within a cycle,
+    -- only a member's own causes are read, not what the cycle propagates (a greatest fixpoint: two
+    -- members would otherwise keep each other unbounded).
+    let ck := (depKey, s.derivationTimeUs + 1000003 * (s.baseSchedules.length + s.recSchedules.length))
+    if !provisional then
+      if let some b := (← unboundedCache.get)[ck]? then return b
+    if fuel == 0 then return false
+    let mut bad := false
+    for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
+      if bad then break
+      for st in steps do
+        let k? : Option SpecKey := match st with
           | .SuchThat outs (.NonRec (r, args)) _ =>
             let is := outs.filterMap fun (n, _) =>
               args.findIdx? fun a => match a with | .Unknown v => v == n | _ => false
-            let k : SpecKey := { inductiveName := r, outputIndices := is, deriveSort := .Enumerator }
-            unless ← (recordMemoRead memo k : IO Bool) do
-              if ← unboundedDep depUnbounded memo k (fuel - 1) then return true
-          | _ => pure ()
-      return !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
-    if depUnbounded s.score > 0 then return true
-    return !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
+            some { inductiveName := r, outputIndices := is, deriveSort := .Enumerator }
+          | .Check (.NonRec (r, _)) _ => some { inductiveName := r, outputIndices := [], deriveSort := .Checker }
+          | _ => none
+        match st, k? with
+        | .Unconstrained .., _ => bad := true; break
+        | _, some k =>
+          if k == depKey then continue
+          if provisional && (← (recordMemoRead memo k : IO Bool)) then continue
+          if ← unboundedDep depUnbounded memo k (fuel - 1) then bad := true; break
+        | _, _ => pure ()
+    if !bad then
+      bad := !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
+    if !provisional then unboundedCache.modify (·.insert ck bad)
+    return bad
   | some (.failed _) => return true
   | _ => return false
 
