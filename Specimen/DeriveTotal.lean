@@ -474,7 +474,7 @@ partial def bwdTree (arity : Name → Nat) (enum : Bool) (t : Tree) (i : Nat) : 
   | .node _ _ arms _ => do
     let some (_, ts) := arms.find? (fun (_, ts) => ts.any (·.rules.contains i))
       | `(tactic| fail "DeriveTotal: rule not found")
-    `(tactic| (try dsimp only; $(← bwdTrees arity enum ts i):tactic))
+    `(tactic| ((try dsimp only); $(← bwdTrees arity enum ts i):tactic))
 end
 
 /-- The constructors an expression names. -/
