@@ -181,11 +181,11 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
     return out
 
 /-- Finiteness's value: whether a mode's searches are finite. -/
-structure Finite where
+structure SearchFinite where
   finite : Bool
   deriving BEq, Repr, Inhabited
 
-deriving instance TypeName for Finite
+deriving instance TypeName for SearchFinite
 
 /-- **Finiteness**: whether a checker's or enumerator's chosen schedules search only finitely —
     every constructor draws nothing unconstrained, uses only finite modes, and the mode's recursion
@@ -193,7 +193,7 @@ deriving instance TypeName for Finite
     makes it not (whether the cycle's own recursion terminates is the block's size-change question,
     `DeriveTotal`'s). A check of a proposition that is not a relation, and a mode with an instance
     of its own, are finite as their instances are: a check always, a search if it is total. -/
-def finiteness : ModeProperty Finite where
+def finiteness : ModeProperty SearchFinite where
   name := `finite
   unknown := ⟨true⟩
   given k := do
