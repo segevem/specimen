@@ -1689,6 +1689,10 @@ def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey Memo
     MetaM Bool := do
   -- a proposition that is not a relation (`a < b`) is decided, not searched
   unless ← isInductive depKey.inductiveName do return false
+  -- a mode in progress or chosen within a cycle: optimistically bounded, so that a cycle's
+  -- members are bounded unless something outside the cycle makes them not (a greatest fixpoint;
+  -- reading the cycle's own counts would let two members keep each other unbounded)
+  if ← (recordMemoRead memo depKey : IO Bool) then return false
   match memo[depKey]? with
   | some (.done s) =>
     -- an instance of its own: a check is a finite computation; a search, only if it is total
