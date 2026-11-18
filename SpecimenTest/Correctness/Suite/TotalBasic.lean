@@ -139,6 +139,26 @@ derive_mutual checker (fun m => SomeBig m)
 
 #guard decide (SomeBig ⟨[(5, 1), (2, 3)]⟩) && !decide (SomeBig ⟨[(5, 1), (4, 3)]⟩)
 
+/-! No input decreases on every call, but their sum does (`CapMerge`'s shape). -/
+inductive Merge : List Nat → List Nat → List Nat → Prop where
+  | nil : Merge [] [] []
+  | left (x : Nat) (a b c : List Nat) : Merge a b c → Merge (x :: a) b (x :: c)
+  | right (y : Nat) (a b c : List Nat) : Merge a b c → Merge a (y :: b) (y :: c)
+
+derive_mutual enumerator (fun a b => ∃ c, Merge a b c)
+
+#guard decide (∃ c, Merge [1] [2] c)
+
+/-- A lexicographic order: the second input grows when the first shrinks. -/
+inductive Lex2 : List Nat → List Nat → Prop where
+  | done (b : List Nat) : Lex2 [] b
+  | outer (x : Nat) (a b : List Nat) : Lex2 a (x :: x :: b) → Lex2 (x :: a) b
+  | inner (x : Nat) (a b : List Nat) : Lex2 (x :: a) b → Lex2 (x :: a) (x :: b)
+
+derive_mutual checker (fun a b => Lex2 a b)
+
+#guard decide (Lex2 [1, 2] [3])
+
 /-! Fallback: a premise with a variable the conclusion does not determine. -/
 inductive IsSquare : Nat → Prop where
   | mk (k : Nat) : IsSquare (k * k)
@@ -154,7 +174,7 @@ run_cmd do
   let laws := env.constants.toList.filterMap fun (n, _) =>
     if n.getPrefix.getPrefix == `Suite.TotalBasic && (n.getString! == "dec_iff" || n.getString! == "any_iff")
     then some n else none
-  unless laws.length == 14 do throwError "expected 14 laws, got {laws}"
+  unless laws.length == 16 do throwError "expected 16 laws, got {laws}"
   for n in laws do
     let axs ← Lean.collectAxioms n
     unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do

@@ -2,6 +2,7 @@ import Specimen.MExp
 import Specimen.Schedules
 import Specimen.Debug
 import Specimen.EnumAny
+import Specimen.SizeChange
 import Lean.Elab.Command
 
 /-!
@@ -94,71 +95,102 @@ partial def patDepths (env : Environment) : Pattern → Nat → List (Name × Na
     variable's depth, less one for each constructor the argument adds around it (`y :: rest`, from
     `x :: y :: rest`, is one below). Arguments mentioning no variable (types, literals) are passed
     over; one mentioning two inputs has none. -/
-partial def argOrigin (orig : Std.HashMap Name (Nat × Nat)) (types : List Name) :
-    ConstructorExpr → Option (Nat × Int)
-  | .Unknown v => orig[v]?.map fun (i, d) => (i, (d : Int))
+partial def argOrigin (orig : Std.HashMap Name (List (Nat × Nat))) (types : List Name) :
+    ConstructorExpr → List (Nat × Int × Bool)
+  | .Unknown v => (orig[v]?.getD []).map fun (i, d) => (i, (d : Int), d == 0)
   | .Ctor _ args =>
     -- a constructor's type arguments (the relation's type parameters) are not parts of the value
     let os := (args.filter fun a => (varsInConstructorExpr a).any (!types.contains ·)).map
       (argOrigin orig types)
     match os with
-    | [] => none
-    | o :: rest =>
-      if os.all Option.isSome then
-        let (i, d) := o.get!
-        if rest.all (fun o' => o'.get!.1 == i) then
-          some (i, (os.map fun o' => o'.get!.2).foldl min d - 1)
-        else none
-      else none
-  | _ => none
+    | [] => []
+    | o :: _ =>
+      -- an input every part is part of, and the least depth below it, less this constructor
+      (o.map (·.1)).eraseDups.filterMap fun i =>
+        let ds := os.map fun l => (l.filter (·.1 == i)).map (·.2.1)
+        if ds.any (·.isEmpty) then none
+        else some (i, (ds.map fun d => d.foldl max (d.head!)).foldl min (ds.head!.head!) - 1, false)
+  | _ => []
 
-/-- A rule's calls: the callee, and for each of its arguments the caller's input it is a part of, and
-    how many constructors below it (`0`: the input itself), if it is one. -/
+/-- `e` with each variable matched against a pattern replaced by it, and each variable by the
+    representative of the variables an equation made equal to it. -/
+partial def expandCE (shape : Std.HashMap Name ConstructorExpr) (rep : Std.HashMap Name Name)
+    (fuel : Nat) : ConstructorExpr → ConstructorExpr
+  | .Unknown v =>
+    match fuel, shape[v]? with
+    | fuel + 1, some e => expandCE shape rep fuel e
+    | _, _ => .Unknown ((rep[v]?).getD v)
+  | .Ctor c args =>
+    -- (a pattern leaves out a constructor's type arguments, an expression has them)
+    .Ctor c ((args.filter fun | .TyCtor .. | .Hole | .CSort _ => false | _ => true).map
+      (expandCE shape rep fuel))
+  | .TyCtor c args => .TyCtor c (args.map (expandCE shape rep fuel))
+  | .FuncApp f args => .FuncApp f (args.map (expandCE shape rep fuel))
+  | e => e
+
+/-- A rule's calls: the callee, and for each of its arguments the caller's inputs it is a part of, how
+    many constructors below each, and whether it is that input. -/
 def ruleCalls (env : Environment) (inputs types : List Name) (steps : List ScheduleStep) :
-    List (Name × List (Option (Nat × Int))) := Id.run do
-  let mut orig : Std.HashMap Name (Nat × Nat) := {}
-  for (x, i) in inputs.zipIdx do orig := orig.insert x (i, 0)
+    List (Name × List (List (Nat × Int × Bool))) := Id.run do
+  let mut orig : Std.HashMap Name (List (Nat × Nat)) := {}
+  for (x, i) in inputs.zipIdx do orig := orig.insert x [(i, 0)]
+  -- what each matched variable is, and which variables an equation made one
+  let mut shape : Std.HashMap Name ConstructorExpr := {}
+  let mut rep : Std.HashMap Name Name := {}
   let mut calls := []
   for step in steps do
     match step with
     | .Match _ s p =>
-      if let some (i, d) := orig[s]? then
-        for (v, k) in patDepths env p 0 do orig := orig.insert v (i, d + k)
+      shape := shape.insert s (constructorExprOfPattern p)
+      for (i, d) in orig[s]?.getD [] do
+        for (v, k) in patDepths env p 0 do
+          orig := orig.insert v ((orig[v]?.getD []) ++ [(i, d + k)])
+    -- an equation between variables: each is a part of what the other is
+    | .Check (.NonRec (``Eq, args)) true =>
+      match args.reverse with
+      | .Unknown v :: .Unknown u :: _ =>
+        let ou := orig[u]?.getD []
+        let ov := orig[v]?.getD []
+        orig := (orig.insert u (ou ++ ov)).insert v (ov ++ ou)
+        let r := (rep[u]?).getD u
+        rep := (rep.insert v r).insert u r
+        rep := rep.fold (init := rep) fun acc k r' => if r' == v then acc.insert k r else acc
+      | _ => pure ()
     | .Check (.Rec f args) _ | .Check (.MutRec f args) _
     | .SuchThat _ (.Rec f args) _ | .SuchThat _ (.MutRec f args) _ =>
-      calls := calls ++ [(f, args.map (argOrigin orig types))]
+      -- an argument rebuilding an input (given the equations) is that input
+      let same (a : ConstructorExpr) (i : Nat) : Bool :=
+        expandCE shape rep 32 a == expandCE shape rep 32 (.Unknown inputs[i]!)
+      calls := calls ++ [(f, args.map fun a =>
+        let os := argOrigin orig types a
+        let eq := (List.range inputs.length).filter (same a)
+        os.filter (fun (i, _, _) => !eq.contains i) ++ eq.map fun i => (i, (0 : Int), true))]
     | _ => pure ()
   return calls
 
-/-- Structural certificates for a block, at most `limit`: a decreasing input for each member such that
-    every call passes, at the callee's, a strict subterm of the caller's. `none` for a block without
-    calls, which needs none. -/
-def structuralCerts (env : Environment) (ms : Array Member) (limit : Nat := 16) :
-    Option (List (Array Nat)) := Id.run do
-  let calls := ms.map fun m => m.rules.flatMap fun r => ruleCalls env m.inputs m.types r.steps
-  if calls.all (·.isEmpty) then return none
+open SizeChange in
+/-- The block's calls as call matrices (`SizeChange`): entry `(i, j)` from the caller's input `i` to
+    the callee's argument `j`, by `argOrigin`. -/
+def blockCalls (env : Environment) (ms : Array Member) (depth : Nat) : List Call := Id.run do
   let idx (w : Name) : Option Nat := ms.findIdx? (·.worker == w)
-  let decreases (pf : Nat) (pg : Nat) (args : List (Option (Nat × Int))) : Bool :=
-    match args[pg]? with
-    | some (some (i, d)) => i == pf && d ≥ 1
-    | _ => false
-  -- Each member's candidates: the inputs its own calls decrease.
-  let cands : Array (List Nat) := ms.mapIdx fun f m =>
-    (List.range m.inputs.length).filter fun p =>
-      calls[f]!.all fun (g, args) => idx g != some f || decreases p p args
-  let mut out : List (Array Nat) := []
-  let mut partials : List (Array Nat) := [#[]]
-  for f in [:ms.size] do
-    partials := partials.flatMap fun acc => cands[f]!.map acc.push
-    partials := partials.take 256
-  for asg in partials do
-    let ok := (List.range ms.size).all fun f =>
-      calls[f]!.all fun (g, args) => match idx g with
-        | some gi => decreases asg[f]! asg[gi]! args
-        | none => true
-    if ok then out := out ++ [asg]
-    if out.length ≥ limit then break
-  return some out
+  let mut out : List Call := []
+  for h : f in [:ms.size] do
+    let m := ms[f]
+    for r in m.rules do
+      for (g, args) in ruleCalls env m.inputs m.types r.steps do
+        let some gi := idx g | continue
+        let cols := ms[gi]!.inputs.length
+        let mut mat : Array (Array (Option Entry)) :=
+          Array.replicate m.inputs.length (Array.replicate cols none)
+        for (os, j) in args.zipIdx do
+          for (i, d, ident) in os do
+            if i < m.inputs.length && j < cols then
+              let e : Entry := { weight := cap depth d, ident }
+              mat := mat.set! i (mat[i]!.set! j (some (match mat[i]![j]! with
+                | some e' => e'.best e
+                | none => e)))
+        out := { caller := f, callee := gi, m := mat } :: out
+  return out.reverse
 
 def ctorTerm (e : ConstructorExpr) : TermElabM Term := do
   let (stx, _) ← (mexpToTSyntax (constructorExprToMExp .allExplicit e) .Checker).run #[]
@@ -582,8 +614,33 @@ def hoistChecks (env : Environment) (inputs : List Name) (steps : List ScheduleS
     | _ => out := out.push step
   return out.toList
 
-/-- The block's definitions, laws and instances, with the certificate `cert` (structural, or `wf`). -/
-def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)) (wf : Bool := false) :
+/-- The measure a certificate gives member `f`, if it is well-founded. -/
+def certMeasure (ms : Array Member) (cert : SizeChange.Cert) (f : Nat) : TermElabM (Option Term) := do
+  let sz (p : Nat) : TermElabM Term := `(sizeOf $(mkIdent ms[f]!.inputs[p]!))
+  match cert with
+  | .none => return none
+  | .structural c | .single c => return some (← sz c[f]!)
+  | .sum S =>
+    let ts ← S[f]!.toArray.mapM sz
+    let mut t := ts[0]!
+    for x in ts.extract 1 ts.size do t ← `($t + $x)
+    return some t
+  | .lex L =>
+    let ts ← L[f]!.toArray.mapM fun | some p => sz p | none => `((0 : Nat))
+    if ts.size == 1 then return some ts[0]! else
+    let mut t := ts.back!
+    for x in ts.pop.reverse do t ← `(($x, $t))
+    return some t
+
+def certString (ms : Array Member) : SizeChange.Cert → String
+  | .none => "not recursive"
+  | .structural c => s!"structural on {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!}"
+  | .single c => s!"well-founded, sizeOf {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!}"
+  | .sum S => s!"well-founded, sum of sizeOf {(List.range ms.size).map fun f => S[f]!.map (ms[f]!.inputs[·]!)}"
+  | .lex L => s!"well-founded, lexicographic {(List.range ms.size).map fun f => L[f]!.map fun | some p => toString ms[f]!.inputs[p]! | none => "0"}"
+
+/-- The block's definitions, laws and instances, with the certificate `cert`. -/
+def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert) :
     TermElabM (Array (TSyntax `command)) := do
   let mut defs : Array (TSyntax `command) := #[]
   let mut laws : Array (TSyntax `command) := #[]
@@ -648,18 +705,32 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
        refine ⟨fun h => ?_, fun h => ?_⟩
        next => $fwd:tactic
        next => $bwd:tactic))
-    match cert with
-    | some c =>
+    -- the measures' decreases: a sum by `omega`, a tuple component by component
+    let dec ← `(tactic| first | omega | (simp_all only [$[$specs:ident],*]; omega))
+    -- (`subst_vars` first: a component equal by an equation is then the same term)
+    let decBy ← `(Lean.Parser.Termination.decreasingBy| decreasing_by all_goals (try subst_vars); all_goals first
+      | $dec:tactic
+      | (apply Prod.Lex.left; $dec:tactic)
+      | (apply Prod.Lex.right; first
+          | $dec:tactic
+          | (apply Prod.Lex.left; $dec:tactic)
+          | (apply Prod.Lex.right; $dec:tactic))
+      | decreasing_tactic)
+    match cert, ← certMeasure ms cert f with
+    | .structural c, _ =>
       let x := mkIdent m.inputs[c[f]!]!
-      defs := defs.push (← if wf then
-          `(command| def $w:ident $bs* : Bool := $body
-              termination_by sizeOf $x:ident
-              decreasing_by all_goals first | (simp_all only [$[$specs:ident],*]; omega) | decreasing_tactic)
-        else `(command| def $w:ident $bs* : Bool := $body termination_by structural $x:ident))
+      defs := defs.push (← `(command| def $w:ident $bs* : Bool := $body termination_by structural $x:ident))
       laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof
           termination_by sizeOf $x:ident
-          decreasing_by all_goals first | (simp_all only [$[$specs:ident],*]; omega) | decreasing_tactic))
-    | none =>
+          $decBy:decreasingBy))
+    | _, some μ =>
+      defs := defs.push (← `(command| def $w:ident $bs* : Bool := $body
+          termination_by $μ:term
+          $decBy:decreasingBy))
+      laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof
+          termination_by $μ:term
+          $decBy:decreasingBy))
+    | _, none =>
       defs := defs.push (← `(command| def $w:ident $bs* : Bool := $body))
       laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof))
     let ibs := m.binders
@@ -786,22 +857,34 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
         break
   if ms.isEmpty then return
   let names := ms.toList.map fun m => m!"{m.key.inductiveName}{m.key.outputIndices}"
-  let certs := structuralCerts env ms
-  -- each certificate as a structural recursion, then each as a well-founded one on `sizeOf`
-  let candidates : List (Option (Array Nat) × Bool) := match certs with
-    | none => [(none, false)]
-    | some cs =>
-      -- structural only on inputs of recursive types (the others have no `brecOn`)
-      let structural := cs.filter fun c => (List.range ms.size).all fun f => ms[f]!.recInputs.getD c[f]! false
-      structural.map (some ·, false) ++ cs.map (some ·, true)
+  -- termination by size change, then the certificates Lean checks, cheapest first
+  let depth := 2
+  let calls := blockCalls env ms depth
+  let arity := ms.map (·.inputs.length)
+  let candidates : List SizeChange.Cert ← if calls.isEmpty then pure [.none] else do
+    if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
+      IO.eprintln s!"=== CALLS {ms.toList.map (·.key.inductiveName)}: {repr (calls.map fun c => (c.caller, c.callee, c.m))}"
+      for m in ms do
+        for r in m.rules do IO.eprintln s!"  {r.ctor}: {r.steps.map ppStep}"
+    if SizeChange.terminates depth calls == some false then
+      say m!"{names}: no total workers (by size change, some loop of calls decreases no input: \
+        the recursion is bounded by no input{if ms.any (·.enum) then ", as for an unbounded output" else ""})"
+      return
+    let singles := SizeChange.singles arity calls
+    -- structural only on inputs of recursive types (the others have no `brecOn`)
+    let structural := singles.filter fun c =>
+      (List.range ms.size).all fun f => ms[f]!.recInputs.getD c[f]! false
+    pure <| structural.map .structural ++ singles.map .single ++
+      ((SizeChange.sumCert arity calls).map .sum).toList ++
+      ((SizeChange.lexCert arity calls).map .lex).toList
   if candidates.isEmpty then
-    say m!"{names}: no total workers (no input decreases on every call)"
+    say m!"{names}: no total workers (terminates by size change, but no sum or lexicographic measure of the inputs decreases)"
     return
   let saved ← get
   let errors (s : Command.State) := (s.messages.toList.filter (·.severity == .error)).length
   let mut why : Array String := #[]
-  for (cert, wf) in candidates do
-    let cmds ← liftTermElabM (blockCmds env ms cert wf)
+  for cert in candidates do
+    let cmds ← liftTermElabM (blockCmds env ms cert)
     withScope (fun sc => { sc with opts := sc.opts.setBool `Elab.async false }) do
       for c in cmds do
         try elabCommand c catch e => logError e.toMessageData
@@ -813,10 +896,7 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
         IO.eprintln s!"=== ACCEPTED {ms.toList.map (·.key.inductiveName)}"
         for c in cmds do
           IO.eprintln (← liftCoreM <| PrettyPrinter.ppCommand c).pretty
-      let how := match cert with
-        | some c => m!"{if wf then "well-founded, sizeOf" else "structural"} on {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!}"
-        | none => m!"not recursive"
-      say m!"{names}: total ({how})"
+      say m!"{names}: total ({certString ms cert})"
       return
     if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
       IO.eprintln s!"=== REJECTED {ms.toList.map (·.key.inductiveName)}"
