@@ -1931,7 +1931,24 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
       if dep.kind == .relation || dep.kind == .checker then
         let depKey : SpecKey := { inductiveName := dep.inductiveName, outputIndices := dep.outputIndices, deriveSort := dep.deriveSort }
         let _ ← deriveBestInductiveSchedule depKey memo scheduleRewriter
-    -- 6. Store result
+    -- 6. Store result — unless a chosen schedule uses a mode that could not be derived: the mode
+    -- cannot be compiled either, and is failed in turn, so that its callers choose otherwise.
+    let memoNow ← memo.get
+    let usesFailed := (base ++ rec_).findSome? fun (c, (steps, _)) =>
+      (collectNonRecDeps steps).findSome? fun dep =>
+        let dk : SpecKey := { inductiveName := dep.inductiveName, outputIndices := dep.outputIndices,
+                              deriveSort := dep.deriveSort }
+        -- (a check of a proposition that is not a relation is resolved at its concrete types, which the
+        -- probe that failed it does not see)
+        if (dep.kind == .relation || (dep.kind == .checker && !dk.outputIndices.isEmpty)) && dk != key then
+          match memoNow[dk]? with
+          | some (.failed _) => some (c, dk)
+          | _ => none
+        else none
+    if let some (c, dk) := usesFailed then
+      memo.modify (·.insert key (.failed s!"{c} needs {dk.inductiveName}{dk.outputIndices}, which could not be derived"))
+      let bundle ← Scoring.getActiveScorerBundle
+      return bundle.penaltyScore
     let endTime ← IO.monoNanosNow
     let elapsed := (endTime - startTime) / 1000
     let ctorScoreList := ctorStats.map fun (name, _, _, s) => (name, s)
