@@ -70,6 +70,27 @@ derive_mutual checker (fun l => Distinct l)
 
 #guard decide (Distinct [1, 2, 3]) && !decide (Distinct [1, 2, 1])
 
+/-! Recursion through a one-constructor wrapper: well-founded, on `sizeOf`. -/
+structure KV where
+  kvs : List (Nat × Nat)
+
+inductive Has : Nat → KV → Prop where
+  | here (k v : Nat) (rest : List (Nat × Nat)) : Has k ⟨(k, v) :: rest⟩
+  | there (k k' v : Nat) (rest : List (Nat × Nat)) : Has k ⟨rest⟩ → Has k ⟨(k', v) :: rest⟩
+
+derive_mutual checker (fun k m => Has k m)
+
+#guard decide (Has 3 ⟨[(1, 0), (2, 0), (3, 0)]⟩) && !decide (Has 4 ⟨[(1, 0), (2, 0), (3, 0)]⟩)
+
+/-! A type parameter. -/
+inductive Mem {α : Type} : α → List α → Prop where
+  | head (x : α) (xs : List α) : Mem x (x :: xs)
+  | tail (x y : α) (xs : List α) : Mem x xs → Mem x (y :: xs)
+
+derive_mutual checker (fun α x l => @Mem α x l)
+
+#guard decide (Mem 3 [1, 2, 3]) && !decide (Mem "d" ["a", "b"])
+
 /-! Fallback: a premise with a variable the conclusion does not determine. -/
 inductive IsSquare : Nat → Prop where
   | mk (k : Nat) : IsSquare (k * k)
@@ -84,7 +105,7 @@ run_cmd do
   let env ← getEnv
   let laws := env.constants.toList.filterMap fun (n, _) =>
     if n.getPrefix.getPrefix == `Suite.TotalBasic && n.getString! == "dec_iff" then some n else none
-  unless laws.length == 6 do throwError "expected 6 laws, got {laws}"
+  unless laws.length == 8 do throwError "expected 8 laws, got {laws}"
   for n in laws do
     let axs ← Lean.collectAxioms n
     unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do

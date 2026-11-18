@@ -201,6 +201,12 @@ partial def disjPath (i n : Nat) : TermElabM Term := do
   else if i == n - 1 then `(Or.inr ?_)
   else `(Or.inl $(← disjPath i (n - 1)))
 
+/-- The constructors an expression names. -/
+partial def exprCtors : ConstructorExpr → List Name
+  | .Ctor c args => c :: args.flatMap exprCtors
+  | .TyCtor _ args | .FuncApp _ args => args.flatMap exprCtors
+  | _ => []
+
 /-- The constructors a pattern names. -/
 partial def patCtors : Pattern → List Name
   | .UnknownPattern u => [u]
@@ -208,7 +214,7 @@ partial def patCtors : Pattern → List Name
   | .LitPattern _ => []
 
 /-- The block's definitions, laws and instances, with the structural certificate `cert`. -/
-def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)) :
+def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)) (wf : Bool := false) :
     TermElabM (Array (TSyntax `command)) := do
   let mut defs : Array (TSyntax `command) := #[]
   let mut laws : Array (TSyntax `command) := #[]
@@ -218,10 +224,13 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
   for m in ms do
     for (_, steps) in m.rules do
       for step in steps do
-        if let .Match _ _ p := step then
-          for c in patCtors p do
-            let n := c ++ `sizeOf_spec
-            if env.contains n && !specs.any (·.getId == n) then specs := specs.push (mkIdent n)
+        let cs := match step with
+          | .Match _ _ p => patCtors p
+          | .Check (.Rec _ args) _ | .Check (.MutRec _ args) _ => args.flatMap exprCtors
+          | _ => []
+        for c in cs do
+          let n := c ++ `sizeOf_spec
+          if env.contains n && !specs.any (·.getId == n) then specs := specs.push (mkIdent n)
   for h : f in [:ms.size] do
     let m := ms[f]
     let bs := m.binders
@@ -258,7 +267,11 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
     match cert with
     | some c =>
       let x := mkIdent m.inputs[c[f]!]!
-      defs := defs.push (← `(command| def $w:ident $bs* : Bool := $disj termination_by structural $x:ident))
+      defs := defs.push (← if wf then
+          `(command| def $w:ident $bs* : Bool := $disj
+              termination_by sizeOf $x:ident
+              decreasing_by all_goals first | (simp_all only [$[$specs:ident],*]; omega) | decreasing_tactic)
+        else `(command| def $w:ident $bs* : Bool := $disj termination_by structural $x:ident))
       laws := laws.push (← `(command| theorem $lawId:ident $bs* : $stmt := by $proof
           termination_by sizeOf $x:ident
           decreasing_by all_goals first | (simp_all only [$[$specs:ident],*]; omega) | decreasing_tactic))
@@ -272,19 +285,32 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : Option (Array Nat)
   return (← block defs) ++ (← block laws) ++ insts
 
 /-- The binders of a checker's inputs, or why it has none (a type parameter, a dependent type). -/
+partial def namedTelescope {α} (ty : Expr) (names : List Name) (k : Array Expr → TermElabM α)
+    (acc : Array Expr := #[]) : TermElabM α := do
+  match ← whnf ty with
+  | .forallE _ d b bi =>
+    let n := names.getD acc.size (Name.mkSimple s!"arg_{acc.size}")
+    withLocalDecl n bi d fun x => namedTelescope (b.instantiate1 x) names k (acc.push x)
+  | _ => k acc
+
 def inputBinders (key : SpecKey) (argNames : List Name) :
     TermElabM (Except String (List Name × Array (TSyntax ``Lean.Parser.Term.bracketedBinder))) := do
   let indInfo ← getConstInfoInduct key.inductiveName
-  forallTelescopeReducing indInfo.type fun xs _ => do
+  namedTelescope indInfo.type argNames fun xs => do
     let mut binders := #[]
     let mut names := []
-    for i in [:xs.size] do
-      let ty ← inferType xs[i]!
-      if ty.isSort then return .error "has a type parameter"
-      if ty.hasFVar then return .error "has an argument of a dependent type"
-      let n := argNames.getD i (Name.mkSimple s!"arg_{i}")
+    for x in xs do
+      let ty ← inferType x
+      let n ← x.fvarId!.getUserName
       names := names ++ [n]
-      binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent n) : $(← PrettyPrinter.delab ty))))
+      if ty.hasLevelParam then return .error "is universe polymorphic"
+      if ty.isSort then
+        -- a type parameter, with the equality the checks on its values need
+        if ty.isProp then return .error "has a proposition parameter"
+        binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent n) : $(← PrettyPrinter.delab ty))))
+        binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| [DecidableEq $(mkIdent n)]))
+      else
+        binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent n) : $(← PrettyPrinter.delab ty))))
     return .ok (names, binders)
 
 /-- Derive the total workers of a component's checkers that can have them (`specimen.emitTotal`).
@@ -324,16 +350,17 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
   if ms.isEmpty then return
   let names := ms.toList.map (·.key.inductiveName)
   let certs := structuralCerts env ms
-  let candidates : List (Option (Array Nat)) := match certs with
-    | none => [none]
-    | some cs => cs.map some
+  -- each certificate as a structural recursion, then each as a well-founded one on `sizeOf`
+  let candidates : List (Option (Array Nat) × Bool) := match certs with
+    | none => [(none, false)]
+    | some cs => cs.map (some ·, false) ++ cs.map (some ·, true)
   if candidates.isEmpty then
-    say m!"{names}: no total checker (no input decreases structurally on every call)"
+    say m!"{names}: no total checker (no input decreases on every call)"
     return
   let saved ← get
   let mut why : Array String := #[]
-  for cert in candidates do
-    let cmds ← liftTermElabM (blockCmds env ms cert)
+  for (cert, wf) in candidates do
+    let cmds ← liftTermElabM (blockCmds env ms cert wf)
     withScope (fun sc => { sc with opts := sc.opts.setBool `Elab.async false }) do
       for c in cmds do
         try elabCommand c catch e => logError e.toMessageData
@@ -343,7 +370,7 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
       env'.contains (ns ++ lawName m.worker) || env'.contains (lawName m.worker)
     if ok then
       let how := match cert with
-        | some c => m!"structural on {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!}"
+        | some c => m!"{if wf then "well-founded, sizeOf" else "structural"} on {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!}"
         | none => m!"not recursive"
       say m!"{names}: total checkers ({how})"
       return
