@@ -108,6 +108,8 @@ def depBase (memo : Std.HashMap SpecKey MemoEntry) (k : SpecKey) : MetaM (Option
   | some (.done s) =>
     if provisional && bound then return none
     return some (Score.unwrap InversionAwareScore s.score).base
+  -- a mode that could not be derived is not unknown: no schedule can use it
+  | some (.failed _) => return some Scorable.worst
   | _ => return none
 
 /-- `BudgetAwareScore`'s step scorer, reading the dependencies through `depBase`, with an unknown
