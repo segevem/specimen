@@ -37,6 +37,8 @@ deriving instance TypeName for InversionAwareScore
 
 instance : Ord InversionAwareScore where
   compare a b :=
+    -- (`unbounded` first, as in `BudgetAwareScore`: whether a total worker can exist at all)
+    (compare a.base.unbounded b.base.unbounded).then <|
     (compare (a.base.selectivity + a.inversion) (b.base.selectivity + b.inversion)).then
       (compare a.base b.base)
 
@@ -111,6 +113,10 @@ def depBase (memo : Std.HashMap SpecKey MemoEntry) (k : SpecKey) : MetaM (Option
 /-- `BudgetAwareScore`'s step scorer, reading the dependencies through `depBase`, with an unknown
 dependency taken at its best (`Total`, no fabrication): a lower bound for whatever it is derived to. -/
 def inversionAwareStepScorer : StepScorer InversionAwareScore := fun key memo inputVars step => do
+  let s ← inversionAwareStepScorer₀ key memo inputVars step
+  let unbounded ← unboundedSteps (fun d => (Score.unwrap InversionAwareScore d).base.unbounded) key memo step
+  return { s with base := { s.base with unbounded } }
+where inversionAwareStepScorer₀ : StepScorer InversionAwareScore := fun key memo inputVars step => do
   let isChecker := key.deriveSort == .Checker || key.deriveSort == .Enumerator
   match step with
   | .Unconstrained _ src _ =>

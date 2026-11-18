@@ -1674,32 +1674,39 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
     inputs (`SizeChange.selfTerminates`, the analysis behind the total workers), or it has an
     instance of its own that is not total. A mode not derived yet, or in progress, counts as
     bounded, so the score is a bound. -/
-def unboundedDep (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) : MetaM Bool := do
+def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) :
+    MetaM Bool := do
   match memo[depKey]? with
   | some (.done s) =>
     -- an instance of its own: bounded only if it is a total one
     if s.alreadyExists then return !(← hasTotalInstance depKey)
-    if (Score.unwrap BudgetAwareScore s.score).unbounded > 0 then return true
+    if depUnbounded s.score > 0 then return true
     return !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
   | some (.failed _) => return true
   | _ => return false
 
+/-- A step's count for `BudgetAwareScore.unbounded`, under `specimen.emitTotal` in a checker or
+    enumerator (`0` otherwise). `depUnbounded` reads the count off a dependency's score, whatever
+    bundle made it. -/
+def unboundedSteps (depUnbounded : Score → Nat) (key : SpecKey) (memo : Std.HashMap SpecKey MemoEntry)
+    (step : ScheduleStep) : MetaM Nat := do
+  unless (key.deriveSort == .Checker || key.deriveSort == .Enumerator) &&
+      Lean.Option.get (← getOptions) specimen.emitTotal do return 0
+  match step with
+  | .Unconstrained .. => pure 1
+  | .SuchThat outputs (.NonRec (indName, args)) _ =>
+    let outputIdxs := outputs.filterMap fun (n, _) =>
+      args.findIdx? fun a => match a with | .Unknown v => v == n | _ => false
+    let depKey : SpecKey := { inductiveName := indName, outputIndices := outputIdxs, deriveSort := .Enumerator }
+    pure (if (← unboundedDep depUnbounded memo depKey) then 1 else 0)
+  | .Check (.NonRec (indName, _)) _ =>
+    let depKey : SpecKey := { inductiveName := indName, outputIndices := [], deriveSort := .Checker }
+    pure (if (← unboundedDep depUnbounded memo depKey) then 1 else 0)
+  | _ => pure 0
+
 def budgetAwareStepScorer : StepScorer BudgetAwareScore := fun key memo inputVars step => do
-  let total := (key.deriveSort == .Checker || key.deriveSort == .Enumerator) &&
-    Lean.Option.get (← getOptions) specimen.emitTotal
   let s ← budgetAwareStepScorer₀ key memo inputVars step
-  unless total do return s
-  let unbounded : Nat ← match step with
-    | .Unconstrained .. => pure 1
-    | .SuchThat outputs (.NonRec (indName, args)) _ =>
-      let outputIdxs := outputs.filterMap fun (n, _) =>
-        args.findIdx? fun a => match a with | .Unknown v => v == n | _ => false
-      let depKey : SpecKey := { inductiveName := indName, outputIndices := outputIdxs, deriveSort := .Enumerator }
-      pure (if (← unboundedDep memo depKey) then 1 else 0)
-    | .Check (.NonRec (indName, _)) _ =>
-      let depKey : SpecKey := { inductiveName := indName, outputIndices := [], deriveSort := .Checker }
-      pure (if (← unboundedDep memo depKey) then 1 else 0)
-    | _ => pure 0
+  let unbounded ← unboundedSteps (fun d => (Score.unwrap BudgetAwareScore d).unbounded) key memo step
   return { s with unbounded }
 
 where budgetAwareStepScorer₀ : StepScorer BudgetAwareScore := fun key memo inputVars step => do
