@@ -1686,21 +1686,35 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
     inputs (`SizeChange.selfTerminates`, the analysis behind the total workers), or it is a search
     with an instance of its own that is not total. A mode not derived yet, or in progress, counts as
     bounded, so the score is a bound. -/
-def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) :
-    MetaM Bool := do
+partial def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey)
+    (fuel : Nat := 4) : MetaM Bool := do
   -- a proposition that is not a relation (`a < b`): checked, it is decided; searched (for `a` and
   -- `b`), it is bounded only by a total instance
   unless ← isInductive depKey.inductiveName do
     return depKey.deriveSort == .Enumerator && !(← hasTotalInstance depKey)
-  -- a mode in progress or chosen within a cycle: optimistically bounded, so that a cycle's
-  -- members are bounded unless something outside the cycle makes them not (a greatest fixpoint;
-  -- reading the cycle's own counts would let two members keep each other unbounded)
-  if ← (recordMemoRead memo depKey : IO Bool) then return false
+  let provisional ← (recordMemoRead memo depKey : IO Bool)
   match memo[depKey]? with
   | some (.done s) =>
     -- an instance of its own: a check is a finite computation; a search, only if it is total
     if s.alreadyExists then
       return depKey.deriveSort == .Enumerator && !(← hasTotalInstance depKey)
+    if provisional then
+      -- chosen within a cycle: what the cycle propagates is not read (two members would keep each
+      -- other unbounded: a greatest fixpoint), but its own causes are — a value it draws, or a mode
+      -- outside the cycle it needs that is unbounded, or its recursion
+      if fuel == 0 then return false
+      for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
+        for st in steps do
+          match st with
+          | .Unconstrained .. => return true
+          | .SuchThat outs (.NonRec (r, args)) _ =>
+            let is := outs.filterMap fun (n, _) =>
+              args.findIdx? fun a => match a with | .Unknown v => v == n | _ => false
+            let k : SpecKey := { inductiveName := r, outputIndices := is, deriveSort := .Enumerator }
+            unless ← (recordMemoRead memo k : IO Bool) do
+              if ← unboundedDep depUnbounded memo k (fuel - 1) then return true
+          | _ => pure ()
+      return !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
     if depUnbounded s.score > 0 then return true
     return !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
   | some (.failed _) => return true
