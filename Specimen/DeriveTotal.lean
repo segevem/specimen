@@ -62,6 +62,8 @@ structure Member where
       is possible). -/
   binders : Array (TSyntax ``Lean.Parser.Term.bracketedBinder)
   recInputs : List Bool
+  /-- The inputs that are type parameters. -/
+  types : List Name
   /-- Each constructor's schedule, in the relation's constructor order. -/
   rules : List Rule
   deriving Inhabited
@@ -90,10 +92,13 @@ partial def patDepths (env : Environment) : Pattern → Nat → List (Name × Na
     variable's depth, less one for each constructor the argument adds around it (`y :: rest`, from
     `x :: y :: rest`, is one below). Arguments mentioning no variable (types, literals) are passed
     over; one mentioning two inputs has none. -/
-partial def argOrigin (orig : Std.HashMap Name (Nat × Nat)) : ConstructorExpr → Option (Nat × Int)
+partial def argOrigin (orig : Std.HashMap Name (Nat × Nat)) (types : List Name) :
+    ConstructorExpr → Option (Nat × Int)
   | .Unknown v => orig[v]?.map fun (i, d) => (i, (d : Int))
   | .Ctor _ args =>
-    let os := (args.filter fun a => !(varsInConstructorExpr a).isEmpty).map (argOrigin orig)
+    -- a constructor's type arguments (the relation's type parameters) are not parts of the value
+    let os := (args.filter fun a => (varsInConstructorExpr a).any (!types.contains ·)).map
+      (argOrigin orig types)
     match os with
     | [] => none
     | o :: rest =>
@@ -107,7 +112,7 @@ partial def argOrigin (orig : Std.HashMap Name (Nat × Nat)) : ConstructorExpr �
 
 /-- A rule's calls: the callee, and for each of its arguments the caller's input it is a part of, and
     how many constructors below it (`0`: the input itself), if it is one. -/
-def ruleCalls (env : Environment) (inputs : List Name) (steps : List ScheduleStep) :
+def ruleCalls (env : Environment) (inputs types : List Name) (steps : List ScheduleStep) :
     List (Name × List (Option (Nat × Int))) := Id.run do
   let mut orig : Std.HashMap Name (Nat × Nat) := {}
   for (x, i) in inputs.zipIdx do orig := orig.insert x (i, 0)
@@ -119,7 +124,7 @@ def ruleCalls (env : Environment) (inputs : List Name) (steps : List ScheduleSte
         for (v, k) in patDepths env p 0 do orig := orig.insert v (i, d + k)
     | .Check (.Rec f args) _ | .Check (.MutRec f args) _
     | .SuchThat _ (.Rec f args) _ | .SuchThat _ (.MutRec f args) _ =>
-      calls := calls ++ [(f, args.map (argOrigin orig))]
+      calls := calls ++ [(f, args.map (argOrigin orig types))]
     | _ => pure ()
   return calls
 
@@ -128,7 +133,7 @@ def ruleCalls (env : Environment) (inputs : List Name) (steps : List ScheduleSte
     calls, which needs none. -/
 def structuralCerts (env : Environment) (ms : Array Member) (limit : Nat := 16) :
     Option (List (Array Nat)) := Id.run do
-  let calls := ms.map fun m => m.rules.flatMap fun r => ruleCalls env m.inputs r.steps
+  let calls := ms.map fun m => m.rules.flatMap fun r => ruleCalls env m.inputs m.types r.steps
   if calls.all (·.isEmpty) then return none
   let idx (w : Name) : Option Nat := ms.findIdx? (·.worker == w)
   let decreases (pf : Nat) (pg : Nat) (args : List (Option (Nat × Int))) : Bool :=
@@ -175,7 +180,9 @@ def lams (vs : List (Name × Option ConstructorExpr)) (body : Term) : TermElabM 
 /-- A constructor's disjunct; `kont` is an enumerator's continuation. -/
 def ruleBody (env : Environment) (enum : Bool) (kont : Ident) (r : Rule) : TermElabM Term := do
   let mut body ← if enum then do
-      let os ← r.outs.toArray.mapM ctorTerm
+      let os ← r.outs.toArray.mapM fun e => do
+        let (stx, _) ← (mexpToTSyntax (constructorExprToMExp .allowImplicit e) .Checker).run #[]
+        pure stx
       `($kont $os*)
     else `(true)
   for step in r.steps.reverse do
@@ -386,7 +393,7 @@ partial def namedTelescope {α} (ty : Expr) (names : List Name) (k : Array Expr 
     (a universe-polymorphic relation, a proposition or type output). -/
 def modeBinders (key : SpecKey) (argNames : List Name) :
     TermElabM (Except String (List Name × List Name × List (Name × Term) ×
-      Array (TSyntax ``Lean.Parser.Term.bracketedBinder) × List Bool)) := do
+      Array (TSyntax ``Lean.Parser.Term.bracketedBinder) × List Bool × List Name)) := do
   let indInfo ← getConstInfoInduct key.inductiveName
   namedTelescope indInfo.type argNames fun xs => do
     let mut binders := #[]
@@ -394,6 +401,7 @@ def modeBinders (key : SpecKey) (argNames : List Name) :
     let mut inputs := []
     let mut outputs := []
     let mut recs := []
+    let mut types := []
     for h : i in [:xs.size] do
       let x := xs[i]
       let ty ← inferType x
@@ -415,11 +423,12 @@ def modeBinders (key : SpecKey) (argNames : List Name) :
       if ty.isSort then
         -- a type parameter, with the equality the checks on its values need
         if ty.isProp then return .error "has a proposition parameter"
+        types := types ++ [n]
         binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent n) : $(← PrettyPrinter.delab ty))))
         binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| [DecidableEq $(mkIdent n)]))
       else
         binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent n) : $(← PrettyPrinter.delab ty))))
-    return .ok (args, inputs, outputs, binders, recs)
+    return .ok (args, inputs, outputs, binders, recs, types)
 
 /-- Derive the total workers of a component's checkers and enumerators that can have them
     (`specimen.emitTotal`). `comp` is the component, each key with its worker's name and schedule;
@@ -446,8 +455,8 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
       | say m!"{key.inductiveName}{key.outputIndices}: no total {what} (a constructor has no schedule)"; continue
     match ← liftTermElabM (modeBinders key indSched.argNames) with
     | .error why => say m!"{key.inductiveName}{key.outputIndices}: no total {what} ({why})"
-    | .ok (args, inputs, outputs, binders, recInputs) =>
-      ms := ms.push { key, worker := w, enum, args, inputs, outputs, binders, recInputs, rules }
+    | .ok (args, inputs, outputs, binders, recInputs, types) =>
+      ms := ms.push { key, worker := w, enum, args, inputs, outputs, binders, recInputs, types, rules }
   -- drop those with an unsupported step, and those that call them, to a fixpoint
   let mut changed := true
   while changed do

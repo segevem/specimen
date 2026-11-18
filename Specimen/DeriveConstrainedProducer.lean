@@ -1788,7 +1788,8 @@ def instanceExistsFor (key : SpecKey) (plausible : Bool := false) : TermElabM Bo
     6. Store result in memo -/
 partial def deriveBestInductiveSchedule (key : SpecKey)
     (memo : IO.Ref (Std.HashMap SpecKey MemoEntry))
-    (scheduleRewriter : List ScheduleStep → List ScheduleStep := id) : TermElabM Score := do
+    (scheduleRewriter : List ScheduleStep → List ScheduleStep := id)
+    (force : Bool := false) : TermElabM Score := do
   -- 1. Check memo
   let current ← memo.get
   match current[key]? with
@@ -1832,7 +1833,8 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
   let argTypes := indTypeComponents.pop
   let _ := argTypes
   let _ := indInfo
-  let instanceExists ← instanceExistsFor key
+  -- (`force`: derive a schedule even so, for a total worker the instance does not give)
+  let instanceExists ← if force then pure false else instanceExistsFor key
   if instanceExists then
     let trivialSched : InductiveSchedule := { key, argNames := [], recFnName := `_, baseSchedules := [], recSchedules := [], score := default, alreadyExists := true }
     memo.modify (·.insert key (.done trivialSched))
@@ -2405,6 +2407,82 @@ def specimenWorkerName (indName : Name) (outIdxs : List Nat) (ds : DeriveSort)
   let tag := (mod ++ currNs).toString.replace "." "_"
   Name.mkSimple s!"specimen_{sort}_{indName.toString.replace "." "_"}{idxs}__{tag}"
 
+/-- Whether `key` has a total instance: `Decidable` for a checker, `Specimen.EnumAny` for an
+    enumerator of one output, at any arguments. -/
+def hasTotalInstance (key : SpecKey) : TermElabM Bool := do
+  try
+    Meta.withNewMCtxDepth do
+      let info ← getConstInfo key.inductiveName
+      let mut t : Expr := .const key.inductiveName (info.levelParams.map fun _ => .zero)
+      let arity := (← getComponentsOfArrowType info.type).size - 1
+      let mut args : Array Expr := #[]
+      for _ in List.range arity do
+        let mv ← Meta.mkFreshExprMVar (some (← inferType t).bindingDomain!)
+        args := args.push mv
+        t := .app t mv
+      match key.deriveSort, key.outputIndices with
+      | .Checker, [] => return (← Meta.synthInstance? (← mkAppM ``Decidable #[t])).isSome
+      | .Enumerator, [i] =>
+        let ty ← inferType args[i]!
+        let p ← Meta.withLocalDeclD `x ty fun x => do
+          let app := mkAppN (.const key.inductiveName (info.levelParams.map fun _ => .zero))
+            (args.set! i x)
+          Meta.mkLambdaFVars #[x] app
+        return (← Meta.synthInstance? (← mkAppM ``Specimen.EnumAny #[ty, p])).isSome
+      | _, _ => return false
+  catch _ => return false
+
+/-- The relations the total workers of `comp` check and search with, as checker and enumerator
+    modes. -/
+def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) : TermElabM (List SpecKey) := do
+  let mut out : List SpecKey := []
+  for (key, _, s) in comp do
+    unless key.deriveSort == .Checker || key.deriveSort == .Enumerator do continue
+    for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
+      for step in steps do
+        let k? : Option SpecKey := match step with
+          | .Check (.NonRec (r, _)) _ => some { inductiveName := r, outputIndices := [], deriveSort := .Checker }
+          | .SuchThat [(v, _)] (.NonRec (r, args)) .Enumerator =>
+            (args.idxOf? (.Unknown v)).map fun i =>
+              { inductiveName := r, outputIndices := [i], deriveSort := .Enumerator }
+          | _ => none
+        if let some k := k? then
+          -- (equalities are decided by `DecidableEq`; the component's own modes are its calls)
+          if k.inductiveName != ``Eq && (← isInductive k.inductiveName) && !out.contains k &&
+              !comp.any (fun (k', _, _) => k'.inductiveName == k.inductiveName &&
+                k'.outputIndices == k.outputIndices && k'.deriveSort == k.deriveSort) then
+            out := out ++ [k]
+  return out
+
+/-- Total workers for what `comp`'s total workers need and has no total instance (a relation with a
+    hand-written `DecOpt`, say): its schedules derived afresh, its components given total workers
+    first, in dependency order. `seen` is what has been tried. -/
+partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule))
+    (seen : IO.Ref (Std.HashSet SpecKey)) : CommandElabM Unit := do
+  for key in ← liftTermElabM (totalDepKeys comp) do
+    if (← seen.get).contains key then continue
+    seen.modify (·.insert key)
+    if ← liftTermElabM (hasTotalInstance key) then continue
+    let memo ← IO.mkRef ({} : Std.HashMap SpecKey MemoEntry)
+    let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
+    let memoV ← memo.get
+    let used := (collectUsedDeps key memoV).toList.filter fun k => match memoV[k]? with
+      | some (MemoEntry.done s) => !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
+      | _ => false
+    for c in computeSpecSCC used memoV do
+      let seenNow ← seen.get
+      let c := c.filter fun k => !seenNow.contains k || k == key
+      let ns ← getCurrNamespace
+      let mod ← getMainModule
+      let members := c.toArray.filterMap fun k => match memoV[k]? with
+        | some (MemoEntry.done s) => some (k, specimenWorkerName k.inductiveName k.outputIndices k.deriveSort ns mod, s)
+        | _ => none
+      if members.isEmpty then continue
+      for (k, _, _) in members do seen.modify (·.insert k)
+      ensureTotalDeps members seen
+      let siblings := members.toList.map fun (k, gn, _) => (k.inductiveName, k.outputIndices, gn, k.deriveSort)
+      Specimen.DeriveTotal.deriveTotals members siblings
+
 /-- Compile each SCC component's specs into `(def, instance)` command pairs.
 
     Builds one consistent name mapping per component (`compMeta`) and reuses it as the
@@ -2435,6 +2513,8 @@ def compileSpecComponents (components : List (List SpecKey))
   let mut compiledComponents : Array (Array (SpecKey × Name) × Array (TSyntax `command) × Array (TSyntax `command)) := #[]
   let mut compiledCodeMap : Std.HashMap SpecKey (String × String) := {}
   let parallel := Lean.Option.get (← getOptions) specimen.parallelCodegen
+  -- the modes tried for total workers on demand (`specimen.emitTotal`)
+  let totalSeen ← IO.mkRef ({} : Std.HashSet SpecKey)
   let mut pending : Array (Array (SpecKey × Name) × Array (SpecKey × Option (Task (Except Exception
       ((TSyntax `command × TSyntax `command) × MessageLog × Nat × Option (String × String)))))) := #[]
   for comp in components do
@@ -2498,6 +2578,7 @@ def compileSpecComponents (components : List (List SpecKey))
       let comp := compMeta.filterMap fun (key, gn) => match finalMemo[key]? with
         | some (.done s) => some (key, gn, s)
         | _ => none
+      ensureTotalDeps comp totalSeen
       Specimen.DeriveTotal.deriveTotals comp compSiblings
     -- Each spec's code in a task of its own (`specimen.parallelCodegen`), started now that the
     -- component's floors, which the code calls, are in the environment the task copies.

@@ -111,6 +111,20 @@ derive_mutual checker (fun k m => PosAt k m)
 -- a later binding of the key: the search must go past the first
 #guard decide (PosAt 1 ⟨[(1, 0), (1, 3)]⟩)
 
+/-! A premise with a hand-written `DecOpt` and no `Decidable`: its total checker is derived on demand. -/
+inductive InL : Nat → List Nat → Prop where
+  | head (x : Nat) (xs : List Nat) : InL x (x :: xs)
+  | tail (x y : Nat) (xs : List Nat) : InL x xs → InL x (y :: xs)
+
+instance : DecOpt (InL x l) := ⟨fun _ => .ok (l.contains x)⟩
+
+inductive Both : Nat → List Nat → List Nat → Prop where
+  | mk (x : Nat) (l₁ l₂ : List Nat) : InL x l₁ → InL x l₂ → Both x l₁ l₂
+
+derive_mutual checker (fun x l₁ l₂ => Both x l₁ l₂)
+
+#guard decide (Both 2 [1, 2] [2]) && !decide (Both 1 [1, 2] [2])
+
 /-! Fallback: a premise with a variable the conclusion does not determine. -/
 inductive IsSquare : Nat → Prop where
   | mk (k : Nat) : IsSquare (k * k)
@@ -126,7 +140,7 @@ run_cmd do
   let laws := env.constants.toList.filterMap fun (n, _) =>
     if n.getPrefix.getPrefix == `Suite.TotalBasic && (n.getString! == "dec_iff" || n.getString! == "any_iff")
     then some n else none
-  unless laws.length == 10 do throwError "expected 10 laws, got {laws}"
+  unless laws.length == 12 do throwError "expected 12 laws, got {laws}"
   for n in laws do
     let axs ← Lean.collectAxioms n
     unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do
