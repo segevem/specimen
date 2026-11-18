@@ -384,17 +384,36 @@ partial def treeBody (env : Environment) (enum : Bool) (dv : List Name) (kont : 
     `(match $(mkIdent s):ident with $alts:matchAlt*)
 end
 
+/-- (→) by strong induction on the measure's value (`Nat.strongRecOn`), not as a recursive theorem:
+    a recursive call's law is the induction hypothesis `ih` at the callee's measure, the callee's
+    conjunct (`index` of `size`), its decrease proved by `dec`. -/
+structure StrongMode where
+  ih : Ident
+  index : Name → Option Nat
+  size : Nat
+  dec : TSyntax `tactic
+
+/-- The `k`th of `n` conjuncts of `e` (`(A ∧ (B ∧ C))`). -/
+partial def andProj (e : Term) (k n : Nat) : TermElabM Term := do
+  if n ≤ 1 then return e
+  if k == 0 then `(($e).1) else andProj (← `(($e).2)) (k - 1) (n - 1)
+
 /-- A call's (→), as a function of its hypothesis: a callee of the block's `mp`, a search's law. -/
-def lawApp (arity : Name → Nat) (enum : Bool) : Source → TermElabM Term
+def lawApp (arity : Name → Nat) (enum : Bool) (sm : Option StrongMode := none) : Source → TermElabM Term
   | .Rec f _ | .MutRec f _ => do
     let holes ← (List.range (arity f)).toArray.mapM fun _ => `(_)
+    if let some sm := sm then
+      if let some k := sm.index f then
+        let e ← `(($(sm.ih) _ (by $(sm.dec):tactic)))
+        return ← `(($(← andProj e k sm.size) $holes* rfl))
     `(($(mkIdent (mpName f enum)) $holes*))
   | .NonRec _ => `((Specimen.EnumAny.any_iff _).mp)
 
 /-- (→) for a rule's remaining steps, `h` its hypothesis: split it, then apply the constructor (an
     enumerator's conclusion outputs read off `h`, the continuation's acceptance). -/
 def fwdScript (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctor : Name) (steps : List ScheduleStep)
-    (outs : List ConstructorExpr) (ri : Nat := 0) : TermElabM (TSyntax `tactic) := do
+    (outs : List ConstructorExpr) (ri : Nat := 0) (sm : Option StrongMode := none) :
+    TermElabM (TSyntax `tactic) := do
   let mut ts : Array (TSyntax `tactic) := #[]
   for step in steps do
     match step with
@@ -405,26 +424,26 @@ def fwdScript (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctor : Name
       ts := ts.push (← `(tactic| (first | specimen_dite at h | (try split at h)) <;> try specimen_absurd))
     | .Check src _ =>
       ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := (Bool.and_eq_true _ _).mp h))
-      ts := ts.push (← `(tactic| replace hr := $(← lawApp arity false src) hr))
+      ts := ts.push (← `(tactic| replace hr := $(← lawApp arity false sm src) hr))
     | .SuchThat vs src@(.NonRec hyp) _ =>
       if vs.length ≥ 2 then
         -- one tuple, taken apart
         let vs := (searchOrder vs hyp.2).map (·.1)
-        ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src) h))
+        ts := ts.push (← `(tactic| replace h := $(← lawApp arity true sm src) h))
         let ps ← vs.toArray.mapM fun v => `(Lean.Parser.Tactic.rcasesPatLo| $(mkIdent v):ident)
         ts := ts.push (← `(tactic| obtain ⟨p, hr, h⟩ := h))
         ts := ts.push (← `(tactic| obtain ⟨$[$ps],*⟩ := p))
         ts := ts.push (← `(tactic| ((try dsimp only at hr); try specimen_whnf at h)))
       else
         let law ← if vs.any (dv.contains ·.1) then `((Specimen.EnumAny.anyD_iff _).mp)
-          else lawApp arity true src
+          else lawApp arity true sm src
         ts := ts.push (← `(tactic| replace h := $law h))
         for (v, _) in vs do
           ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, h⟩ := h))
         ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := h))
         ts := ts.push (← `(tactic| try specimen_whnf at h))
     | .SuchThat vs src _ =>
-      ts := ts.push (← `(tactic| replace h := $(← lawApp arity true src) h))
+      ts := ts.push (← `(tactic| replace h := $(← lawApp arity true sm src) h))
       for (v, _) in vs do
         ts := ts.push (← `(tactic| obtain ⟨$(mkIdent v):ident, h⟩ := h))
       ts := ts.push (← `(tactic| obtain ⟨hr, h⟩ := h))
@@ -530,32 +549,34 @@ partial def disjPath (i n : Nat) : TermElabM Term := do
 
 mutual
 /-- (→) for `h : (t₁ || … || tₙ) = true`. -/
-partial def fwdTrees (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctors : Array Name) (ts : List Tree) :
+partial def fwdTrees (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctors : Array Name) (ts : List Tree)
+    (sm : Option StrongMode := none) :
     TermElabM (TSyntax `tactic) := do
   match ts with
   | [] => `(tactic| first | specimen_absurd | contradiction)
-  | [t] => fwdTree arity enum dv ctors t
+  | [t] => fwdTree arity enum dv ctors sm t
   | _ =>
     -- (`treesBody`'s balanced disjunction, halved)
     let mid := ts.length / 2
-    let l ← fwdTrees arity enum dv ctors (ts.take mid)
-    let r ← fwdTrees arity enum dv ctors (ts.drop mid)
+    let l ← fwdTrees arity enum dv ctors (ts.take mid) sm
+    let r ← fwdTrees arity enum dv ctors (ts.drop mid) sm
     `(tactic| (replace h := Bool.or_eq_true_iff.mp h; rcases h with h | h
                next => $l:tactic
                next => $r:tactic))
 
-partial def fwdTree (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctors : Array Name) : Tree → TermElabM (TSyntax `tactic)
-  | .leaf i st os => fwdScript arity enum dv ctors[i]! st os i
+partial def fwdTree (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctors : Array Name)
+    (sm : Option StrongMode := none) : Tree → TermElabM (TSyntax `tactic)
+  | .leaf i st os => fwdScript arity enum dv ctors[i]! st os i sm
   | .node _ s [(p, ts)] false => do
     -- a structure's one constructor: Lean may have compiled the match away (to projections), so
     -- `split` would take the next `if` (another rule's check); take the variable apart instead
     if irrefutableErased (← getEnv) p then
-      return ← `(tactic| (cases $(mkIdent s):ident; (try dsimp only at h); $(← fwdTrees arity enum dv ctors ts):tactic))
-    `(tactic| (split at h; next => $(← fwdTrees arity enum dv ctors ts):tactic; all_goals first | specimen_absurd | contradiction))
+      return ← `(tactic| (cases $(mkIdent s):ident; (try dsimp only at h); $(← fwdTrees arity enum dv ctors ts sm):tactic))
+    `(tactic| (split at h; next => $(← fwdTrees arity enum dv ctors ts sm):tactic; all_goals first | specimen_absurd | contradiction))
   | .node _ _ arms _ => do
     let mut nexts : Array (TSyntax `tactic) := #[]
     for (_, ts) in arms do
-      nexts := nexts.push (← `(tactic| next => $(← fwdTrees arity enum dv ctors ts):tactic))
+      nexts := nexts.push (← `(tactic| next => $(← fwdTrees arity enum dv ctors ts sm):tactic))
     `(tactic| (split at h; $[$nexts]*; all_goals first | specimen_absurd | contradiction))
 end
 
@@ -640,6 +661,20 @@ def certString (ms : Array Member) : SizeChange.Cert → String
   | .scaled c r k => s!"well-founded, {k} * sizeOf {(List.range ms.size).map fun f => ms[f]!.inputs[c[f]!]!} + {r.toList}"
   | .lex L => s!"well-founded, lexicographic {(List.range ms.size).map fun f => L[f]!.map fun | some p => toString ms[f]!.inputs[p]! | none => "0"}"
 
+/-- The names a binder list binds, as `intro` patterns (an instance's: `_`), and those of its explicit
+    binders, as arguments. -/
+def binderNames (bs : Array (TSyntax ``Lean.Parser.Term.bracketedBinder)) : TermElabM (Array Term × Array Term) := do
+  let mut pats : Array Term := #[]
+  let mut args : Array Term := #[]
+  for b in bs do
+    let b := b.raw
+    if b.getKind == ``Lean.Parser.Term.instBinder then pats := pats.push (← `(_))
+    else
+      for id in b[1].getArgs do
+        pats := pats.push ⟨id⟩
+        if b.getKind == ``Lean.Parser.Term.explicitBinder then args := args.push ⟨id⟩
+  return (pats, args)
+
 /-- A member's (←) for one constructor, through the relations' recursor: the constructor's fields
     named as its scripts name them (`none`: unnamed), and the script, with its premises' induction
     hypotheses for the recursive calls. -/
@@ -694,10 +729,20 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
         for c in cs do
           let n := c ++ `sizeOf_spec
           if env.contains n && !specs.any (·.getId == n) then specs := specs.push (mkIdent n)
+  -- (an argument a rule wrapped in `id`, `HasType (id x₂)`: its `sizeOf` the argument's)
+  specs := specs.push (mkIdent ``id_eq)
   let arity (w : Name) : Nat := match ms.find? (·.worker == w) with
     | some m => m.inputs.length + (if m.enum then 1 else 0)
     | none => 0
   let kont := mkIdent `kont
+  -- (→) by strong induction on a natural-number measure (`StrongMode`), when the certificate gives one
+  let strong := specimen.totalMpStrong.get (← getOptions) &&
+    (match cert with | .structural _ | .single _ | .sum _ | .scaled .. => true | _ => false)
+  let ihId := mkIdent `ih
+  let nId := mkIdent `μn
+  let mut strongPs : Array Term := #[]
+  let mut strongProofs : Array Term := #[]
+  let mut strongProjs : Array (Ident × Array (TSyntax ``Lean.Parser.Term.bracketedBinder) × Term × Array Term) := #[]
   for h : f in [:ms.size] do
     let m := ms[f]
     let w := mkIdent (totalName m.worker m.enum)
@@ -823,6 +868,23 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
           | (apply Prod.Lex.left; $dec:tactic)
           | (apply Prod.Lex.right; $dec:tactic))
       | decreasing_tactic)
+    if strong then
+      let μ ← match cert, ← certMeasure ms cert f with
+        | .structural c, _ => `(sizeOf $(mkIdent m.inputs[c[f]!]!))
+        | _, some μ => pure μ
+        | _, none => `(0)
+      let decS ← `(tactic| first | omega | ($sized:tactic; first | omega | ((try subst_vars); $dec:tactic)))
+      let sm : StrongMode := { ih := ihId, index := fun w => ms.findIdx? (·.worker == w), size := ms.size, dec := decS }
+      let fwdS ← fwdTrees arity m.enum dv ctors trees sm
+      let (pats, as) ← binderNames bs
+      strongPs := strongPs.push (← `(∀ $bs*, $μ = $nId → $stmt))
+      strongProofs := strongProofs.push (← `(by
+        intro $[$pats]* hμ h
+        subst hμ
+        set_option simprocs false in
+        (rw [$eqDef:ident] at h
+         $fwdS:tactic)))
+      strongProjs := strongProjs.push (mpId, bs, stmt, as)
     match cert, ← certMeasure ms cert f with
     | .structural c, _ =>
       let x := mkIdent m.inputs[c[f]!]!
@@ -869,6 +931,31 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
         decidable_of_iff _ ($lawId $ins*)))
   let block (cs : Array (TSyntax `command)) : TermElabM (Array (TSyntax `command)) := do
     if cs.size > 1 then return #[← `(command| mutual $cs* end)] else return cs
+  if strong && !strongPs.isEmpty then
+    let base := totalName ms[0]!.worker ms[0]!.enum
+    let allId := mkIdent (base ++ `mp_all)
+    let motId := mkIdent (base ++ `mp_motive)
+    let mut conj : Term := strongPs.back!
+    for q in strongPs.pop.reverse do conj ← `($q ∧ $conj)
+    -- the motive; a step per member, its law at `μn` from the motive below it (a declaration of its
+    -- own: the kernel checks them apart); the induction, the steps put together
+    let mot ← `(command| abbrev $motId:ident ($nId:ident : Nat) : Prop := $conj)
+    let mut cmds : Array (TSyntax `command) := #[mot]
+    let mut steps : Array Term := #[]
+    for h : k in [:strongProofs.size] do
+      let stepId := mkIdent (base ++ Name.mkSimple s!"mp_step_{k}")
+      cmds := cmds.push (← `(command| theorem $stepId:ident ($nId:ident : Nat)
+          ($ihId:ident : ∀ m, m < $nId → $motId m) : $(strongPs[k]!) := $(strongProofs[k])))
+      steps := steps.push (← `($stepId $nId $ihId))
+    let body ← if steps.size == 1 then pure steps[0]! else `(⟨$[$steps],*⟩)
+    cmds := cmds.push (← `(command| theorem $allId:ident : ∀ $nId:ident : Nat, $motId $nId :=
+      fun $nId:ident => Nat.strongRecOn (motive := $motId) $nId fun $nId:ident $ihId:ident => $body))
+    let mut projs : Array (TSyntax `command) := cmds
+    for h : k in [:strongProjs.size] do
+      let (mpId, bs, stmt, as) := strongProjs[k]
+      let e ← andProj (← `(($allId _))) k strongProjs.size
+      projs := projs.push (← `(command| theorem $mpId:ident $bs* : $stmt := $e $as* rfl))
+    return { pre := (← block defs) ++ projs, mprs := ← block mprs, post := iffs ++ insts, recs }
   return { pre := (← block defs) ++ (← block laws), mprs := ← block mprs, post := iffs ++ insts, recs }
 
 /-- The block's (←) laws through its relations' recursor, when they are one mutual group: a motive

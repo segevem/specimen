@@ -154,6 +154,11 @@ register_option specimen.emitTotal : Bool := {
 }
 
 /-- When true, `derive_mutual` reports, for each checker, whether it got a total worker, and why not. -/
+register_option specimen.totalMpStrong : Bool := {
+  defValue := true
+  descr := "prove the total workers' (→) laws by strong induction on the certificate's measure (`Nat.strongRecOn`, one theorem for the block), not as recursive theorems with `termination_by`"
+}
+
 register_option specimen.totalByRecursor : Bool := {
   defValue := true
   descr := "prove the total workers' (←) laws through the relations' recursor (one theorem per constructor) when the block's relations are one mutual group, not by structural recursion on the derivation"
