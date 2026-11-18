@@ -1,0 +1,91 @@
+import Specimen
+import Specimen.Basalt
+
+open Basalt
+
+set_option specimen.autoDeriveDeps true
+set_option specimen.emitBasalt true
+set_option specimen.multiOutput true
+set_option specimen.richOutput false
+set_option specimen.emitTotal true
+set_option specimen.reportTotal true
+
+namespace Suite.TotalBasic
+
+/-! A decidable premise, and a call on a rebuilt subterm (`y :: rest`). -/
+inductive Sorted : List Nat → Prop where
+  | nil : Sorted []
+  | one (x : Nat) : Sorted [x]
+  | cons (x y : Nat) (rest : List Nat) : x ≤ y → Sorted (y :: rest) → Sorted (x :: y :: rest)
+
+derive_mutual checker (fun l => Sorted l)
+
+#guard decide (Sorted [1, 2, 2, 5])
+#guard !decide (Sorted [1, 3, 2])
+
+/-! Mutual. -/
+mutual
+inductive Ev : Nat → Prop where
+  | zero : Ev 0
+  | succ (n : Nat) : Od n → Ev (n + 1)
+inductive Od : Nat → Prop where
+  | succ (n : Nat) : Ev n → Od (n + 1)
+end
+
+derive_mutual checker (fun n => Ev n), checker (fun n => Od n)
+
+#guard decide (Ev 10) && !decide (Ev 7) && decide (Od 7)
+
+/-! Nested, mutual through a list of pairs, with a non-linear conclusion. -/
+inductive Ty where
+  | nat
+  | name (s : String)
+  | set (t : Ty)
+  | record (fs : List (String × Ty))
+
+mutual
+inductive Compat : Ty → Ty → Prop where
+  | nat : Compat .nat .nat
+  | name (s : String) : Compat (.name s) (.name s)
+  | set (t₁ t₂ : Ty) : Compat t₁ t₂ → Compat (.set t₁) (.set t₂)
+  | record (r₁ r₂ : List (String × Ty)) : CompatR r₁ r₂ → Compat (.record r₁) (.record r₂)
+inductive CompatR : List (String × Ty) → List (String × Ty) → Prop where
+  | nil : CompatR [] []
+  | cons (k : String) (t₁ t₂ : Ty) (r₁ r₂ : List (String × Ty)) :
+      Compat t₁ t₂ → CompatR r₁ r₂ → CompatR ((k, t₁) :: r₁) ((k, t₂) :: r₂)
+end
+
+derive_mutual checker (fun a b => Compat a b), checker (fun a b => CompatR a b)
+
+#guard decide (Compat (.record [("x", .set .nat)]) (.record [("x", .set .nat)]))
+#guard !decide (Compat (.record [("x", .set .nat)]) (.record [("y", .set .nat)]))
+#guard !decide (Compat (.name "a") (.name "b"))
+
+/-! A negated decidable premise. -/
+inductive Distinct : List Nat → Prop where
+  | nil : Distinct []
+  | cons (x : Nat) (xs : List Nat) : x ∉ xs → Distinct xs → Distinct (x :: xs)
+
+derive_mutual checker (fun l => Distinct l)
+
+#guard decide (Distinct [1, 2, 3]) && !decide (Distinct [1, 2, 1])
+
+/-! Fallback: a premise with a variable the conclusion does not determine. -/
+inductive IsSquare : Nat → Prop where
+  | mk (k : Nat) : IsSquare (k * k)
+
+derive_mutual checker (fun n => IsSquare n)
+
+end Suite.TotalBasic
+
+/-! Every law is axiom-clean, and there is one per total checker. -/
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  let laws := env.constants.toList.filterMap fun (n, _) =>
+    if n.getPrefix.getPrefix == `Suite.TotalBasic && n.getString! == "dec_iff" then some n else none
+  unless laws.length == 6 do throwError "expected 6 laws, got {laws}"
+  for n in laws do
+    let axs ← Lean.collectAxioms n
+    unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do
+      throwError "{n} depends on {axs}"

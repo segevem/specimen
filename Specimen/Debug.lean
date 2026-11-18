@@ -144,6 +144,21 @@ register_option specimen.deriveFloors : Bool := {
   descr := "under specimen.sizeSplit, derive each generator's floor function and use it in the split"
 }
 
+/-- When true, `derive_mutual` also derives a **total** checker `W.dec : inputs → Bool` for each
+    checker it can (`Specimen.DeriveTotal`): no fuel and no size, its termination checked by Lean, with
+    its law `W.dec_iff : W.dec ins = true ↔ R ins` and a `Decidable` instance. A checker it cannot keeps
+    only its fuelled worker. Off by default. -/
+register_option specimen.emitTotal : Bool := {
+  defValue := false
+  descr := "derive total checkers (no fuel, no size) with their laws and Decidable instances, where a termination argument is found"
+}
+
+/-- When true, `derive_mutual` reports, for each checker, whether it got a total worker, and why not. -/
+register_option specimen.reportTotal : Bool := {
+  defValue := false
+  descr := "report which checkers got total workers (specimen.emitTotal), and why the others did not"
+}
+
 /-- When true (with `specimen.emitBasalt`), `derive_mutual` proves each derived generator complete:
     `W.complete` (every derivation is produced at every large enough size) and a
     `BacktrackGenForComplete` instance, relative to the `BacktrackGenForComplete` and

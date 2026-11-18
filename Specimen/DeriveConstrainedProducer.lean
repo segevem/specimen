@@ -14,6 +14,7 @@ import Specimen.Rejections
 import Specimen.Utils
 import Specimen.Debug
 import Specimen.DeriveFloors
+import Specimen.DeriveTotal
 import Plausible.Arbitrary
 
 import Lean.Elab.Command
@@ -2492,6 +2493,12 @@ def compileSpecComponents (components : List (List SpecKey))
           timerLog s!"  floorfn {key.inductiveName}{key.outputIndices}: refined floor dropped: {("; ".intercalate why.toList).take 400}"
         if reportTimers then
           timerLog s!"  floorfn {key.inductiveName}{key.outputIndices}: derive {(tF1 - tF0) / 1000000} ms, elab {((← IO.monoNanosNow) - tF1) / 1000000} ms at {tF0 / 1000000}"
+    -- The component's total checkers (`specimen.emitTotal`), alongside the fuelled ones.
+    if Lean.Option.get (← getOptions) specimen.emitTotal then
+      let comp := compMeta.filterMap fun (key, gn) => match finalMemo[key]? with
+        | some (.done s) => some (key, gn, s)
+        | _ => none
+      Specimen.DeriveTotal.deriveTotals comp compSiblings
     -- Each spec's code in a task of its own (`specimen.parallelCodegen`), started now that the
     -- component's floors, which the code calls, are in the environment the task copies.
     if parallel then
