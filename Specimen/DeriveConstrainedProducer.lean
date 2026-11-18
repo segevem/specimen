@@ -1804,8 +1804,12 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
 
   -- 2. Non-inductive heads (e.g. LE.le, Not) — try to find an existing instance
   unless (← isInductive key.inductiveName) do
-    -- For non-inductives, check if a Decidable instance exists (gives DecOpt via [Decidable P] : DecOpt P)
-    let hasInstance ← try
+    -- For non-inductives, check if a Decidable instance exists (gives DecOpt via [Decidable P] : DecOpt P).
+    -- That serves a check only: a mode producing some of the arguments (`[a, a'] ← a < a'`) needs a
+    -- producer instance of its own, and is unavailable without one.
+    let hasInstance ← if !key.outputIndices.isEmpty then
+        try instanceExistsFor key catch _ => pure false
+      else try
       Meta.withNewMCtxDepth do
         -- Build a proposition with metavar args and check Decidable
         let info ← getConstInfo key.inductiveName
@@ -1817,14 +1821,14 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
           t := .app t mv
         let result ← Meta.synthInstance? (← mkAppM ``Decidable #[t])
         pure result.isSome
-    catch _ => pure false
+      catch _ => pure false
     if hasInstance then
       let trivialSched : InductiveSchedule := { key, argNames := [], recFnName := `_, baseSchedules := [], recSchedules := [], score := default, alreadyExists := true }
       memo.modify (·.insert key (.done trivialSched))
       let bundle ← Scoring.getActiveScorerBundle
       return bundle.emptyScore
     else
-      memo.modify (·.insert key (.failed s!"{key.inductiveName} is not inductive and has no Decidable instance"))
+      memo.modify (·.insert key (.failed s!"{key.inductiveName} is not inductive and has no {if key.outputIndices.isEmpty then "Decidable" else "producer"} instance"))
       let bundle ← Scoring.getActiveScorerBundle
       return bundle.penaltyScore
 
