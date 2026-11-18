@@ -1671,15 +1671,16 @@ def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
 
 /-- Whether a step searches or checks a mode no finite search covers (`BudgetAwareScore.unbounded`):
     its own score says so, or its recursion on itself does not terminate by size change on its
-    inputs (`SizeChange.selfTerminates`, the analysis behind the total workers), or it has an
-    instance of its own that is not total. A mode not derived yet, or in progress, counts as
+    inputs (`SizeChange.selfTerminates`, the analysis behind the total workers), or it is a search
+    with an instance of its own that is not total. A mode not derived yet, or in progress, counts as
     bounded, so the score is a bound. -/
 def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) :
     MetaM Bool := do
   match memo[depKey]? with
   | some (.done s) =>
-    -- an instance of its own: bounded only if it is a total one
-    if s.alreadyExists then return !(← hasTotalInstance depKey)
+    -- an instance of its own: a check is a finite computation; a search, only if it is total
+    if s.alreadyExists then
+      return depKey.deriveSort == .Enumerator && !(← hasTotalInstance depKey)
     if depUnbounded s.score > 0 then return true
     return !Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)
   | some (.failed _) => return true
