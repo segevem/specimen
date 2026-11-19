@@ -154,6 +154,15 @@ register_option specimen.emitTotal : Bool := {
   descr := "derive total checkers and enumerators (no fuel, no size) with their laws and Decidable/TotalFor instances, where a termination argument is found"
 }
 
+/-- When true (with `specimen.emitTotal` and `specimen.emitBasalt`), a derived generator draws a
+    premise that has a total producer (`Specimen.TotalFor`, its value bounded by what is known) from
+    it, uniformly over its values (`TotalFor.uniform`), not from the premise's sized generator: exact,
+    and taking no size. Off by default: it changes the generators' distributions. -/
+register_option specimen.preferTotal : Bool := {
+  defValue := false
+  descr := "draw a generator's premises that have total producers from them (TotalFor.uniform), not from their sized generators"
+}
+
 /-- When true, `derive_mutual` reports, for each checker, whether it got a total worker, and why not. -/
 register_option specimen.matchTrees : Bool := {
   defValue := false

@@ -1,6 +1,7 @@
 import Specimen.MExp
 import Specimen.Schedules
 import Specimen.Debug
+import Specimen.ModeProperty
 
 /-!
 # Deriving a relation's floors
@@ -15,6 +16,9 @@ Two refinements, tried first (the plain floor above is the fallback):
 * *Guards.* A rule's leading equation between what its inputs bind (a literal input index, which
   Specimen checks rather than matches: `h = 0`) restricts it as its patterns do, so a leaf rule no
   longer costs `0` at every input.
+* *Total premises* (`specimen.preferTotal`). A rule's leading check that has a `Decidable` instance,
+  or search whose premise has a total producer (`TotalFor`), on what its inputs bind, restricts it
+  too: at inputs where the check fails, or the premise has no value, the rule does not apply.
 * *Relevance.* The floor depends only on some of its inputs: those a rule matches or guards on, and,
   transitively, those passed to such a position of a recursive call. A call counts when the arguments
   at those positions are bound; the others, perhaps values the rule drew, are irrelevant, and the
@@ -38,11 +42,21 @@ partial def ctorExprVars : ConstructorExpr → List Name
 inductive Lead where
   | mtch (explicit : Explicit) (scrutinee : Name) (pattern : Pattern)
   | guard (lhs rhs : ConstructorExpr) (holds : Bool)
+  /-- A check a total checker decides, required to hold (`true`) or to fail. -/
+  | decided (hyp : HypothesisExpr) (holds : Bool)
+  /-- A search, for `v`, of a premise with a total producer: some value must satisfy it. -/
+  | nonEmpty (v : Name) (ty : Option ConstructorExpr) (hyp : HypothesisExpr)
+
+/-- What a floor may read of a rule's premises: which checks have total checkers, and which searches'
+    premises, for which variable, total producers. -/
+structure Known where
+  checks : List HypothesisExpr := []
+  searches : List (HypothesisExpr × Name) := []
 
 /-- A rule's leading matches (and, with `guards`, equations) on its inputs, with what they bind and
     which of those are smaller than the inputs. A check the floor cannot read is passed over: leaving
     a restriction out keeps the floor a lower bound. -/
-def readLeads (guards : Bool) (inputs : List Name) (steps : List ScheduleStep) :
+def readLeads (guards : Bool) (inputs : List Name) (steps : List ScheduleStep) (known : Known := {}) :
     Array Lead × List Name × List Name := Id.run do
   let mut bound := inputs
   let mut smaller : List Name := []
@@ -60,7 +74,15 @@ def readLeads (guards : Bool) (inputs : List Name) (steps : List ScheduleStep) :
         let rhs := args[args.length - 1]!
         if (ctorExprVars lhs ++ ctorExprVars rhs).all bound.contains then
           ls := ls.push (.guard lhs rhs holds)
+      else if guards && known.checks.contains (n, args) && (args.flatMap ctorExprVars).all bound.contains then
+        ls := ls.push (.decided (n, args) holds)
     | .Check .. => pure ()
+    | .SuchThat [(v, ty)] (.NonRec (n, args)) _ =>
+      -- (the last lead: what follows reads the value searched, which the floor does not fix)
+      if guards && known.searches.contains ((n, args), v) &&
+          ((args.flatMap ctorExprVars).filter (· != v)).all bound.contains then
+        ls := ls.push (.nonEmpty v ty (n, args))
+      break
     | _ => break
   return (ls, bound, smaller)
 
@@ -72,15 +94,18 @@ def recCalls (steps : List ScheduleStep) : List (List ConstructorExpr) :=
     | _ => none
 
 /-- The input positions the floor depends on (see the module docstring), or every position. -/
-def relevantInputs (inputs : List Name) (rules : List (List ScheduleStep)) : List Nat := Id.run do
+def relevantInputs (inputs : List Name) (rules : List (List ScheduleStep)) (known : Known := {}) :
+    List Nat := Id.run do
   let posOf (v : Name) : Option Nat := inputs.idxOf? v
   let mut rel : List Nat := []
   for steps in rules do
-    let (ls, _, _) := readLeads true inputs steps
+    let (ls, _, _) := readLeads true inputs steps known
     for l in ls do
       let vs := match l with
         | .mtch _ s _ => [s]
         | .guard lhs rhs _ => ctorExprVars lhs ++ ctorExprVars rhs
+        | .decided (_, args) _ => args.flatMap ctorExprVars
+        | .nonEmpty v _ (_, args) => (args.flatMap ctorExprVars).filter (· != v)
       for v in vs do
         if let some i := posOf v then
           unless rel.contains i do rel := rel ++ [i]
@@ -105,11 +130,27 @@ def floorCmd (indSched : InductiveSchedule) (w : Name) (inputs : List Name)
   let floorId := mkIdent (w ++ `floor)
   let env ← getEnv
   let rules := (indSched.baseSchedules ++ indSched.recSchedules).map (·.2.1)
-  let rel := (if refined then relevantInputs inputs rules else List.range inputs.length).mergeSort
+  -- (`specimen.preferTotal`) the premises a total checker or producer decides
+  let mut known : Known := {}
+  if refined && specimen.preferTotal.get (← getOptions) && specimen.emitTotal.get (← getOptions) then
+    for steps in rules do
+      for st in steps do
+        match st with
+        | .Check (.NonRec (n, args)) _ =>
+          if n != ``Eq && !known.checks.contains (n, args) &&
+              (← Specimen.hasTotalInstance { inductiveName := n, outputIndices := [], deriveSort := .Checker }) then
+            known := { known with checks := known.checks ++ [(n, args)] }
+        | .SuchThat [(v, _)] (.NonRec (n, args)) _ =>
+          if let some i := args.idxOf? (.Unknown v) then
+            if (args.filter (· == .Unknown v)).length == 1 && !known.searches.contains ((n, args), v) &&
+                (← Specimen.hasTotalInstance { inductiveName := n, outputIndices := [i], deriveSort := .Enumerator }) then
+              known := { known with searches := known.searches ++ [((n, args), v)] }
+        | _ => pure ()
+  let rel := (if refined then relevantInputs inputs rules known else List.range inputs.length).mergeSort
   let binders := rel.toArray.filterMap fun j => allBinders[j]?
   let mut costs : Array (TSyntax `term) := #[]
   for steps in rules do
-    let (ls, bound, smaller) := readLeads refined inputs steps
+    let (ls, bound, smaller) := readLeads refined inputs steps known
     let sized := countSizeConsumingCalls key.inductiveName steps
     let mut cost : TSyntax `term ← if sized > 0 then `(1) else `(0)
     for args in recCalls steps do
@@ -143,6 +184,22 @@ def floorCmd (indSched : InductiveSchedule) (w : Name) (inputs : List Name)
         let (l, _) ← (mexpToTSyntax (constructorExprToMExp .allExplicit lhs) .Generator).run #[]
         let (r, _) ← (mexpToTSyntax (constructorExprToMExp .allExplicit rhs) .Generator).run #[]
         body ← if holds then `(if $l = $r then $body else none) else `(if $l = $r then none else $body)
+      | .decided (n, args) holds =>
+        let as ← args.toArray.mapM fun a => do
+          let (stx, _) ← (mexpToTSyntax (constructorExprToMExp .allExplicit a) .Generator).run #[]
+          pure stx
+        let h ← `(@$(mkIdent n) $as*)
+        body ← if holds then `(if $h then $body else none) else `(if $h then none else $body)
+      | .nonEmpty v ty (n, args) =>
+        let as ← args.toArray.mapM fun a => do
+          let (stx, _) ← (mexpToTSyntax (constructorExprToMExp .allExplicit a) .Generator).run #[]
+          pure stx
+        let lam ← match ty with
+          | some t => do
+            let (tStx, _) ← (mexpToTSyntax (constructorExprToMExp .allExplicit t) .Generator).run #[]
+            `(fun ($(mkIdent v) : $tStx) => @$(mkIdent n) $as*)
+          | none => `(fun $(mkIdent v):ident => @$(mkIdent n) $as*)
+        body ← `(if Specimen.TotalFor.nonempty (P := $lam) = true then $body else none)
     costs := costs.push body
   -- Named, not quoted: `minFloor` is not imported here, so a quoted reference would not resolve.
   let minFloor := mkIdent (Name.mkStr3 "Specimen" "SizeSplit" "minFloor")

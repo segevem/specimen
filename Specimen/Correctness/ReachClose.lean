@@ -1,4 +1,5 @@
 import Specimen.Correctness.ReachObs
+import Specimen.Correctness.TotalLaws
 import Specimen.WorkerRegistry
 import Specimen.Correctness.LawClasses
 import Specimen.Debug

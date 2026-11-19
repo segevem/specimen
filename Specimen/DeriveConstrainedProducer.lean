@@ -2544,11 +2544,11 @@ def specimenWorkerName (indName : Name) (outIdxs : List Nat) (ds : DeriveSort)
   Name.mkSimple s!"specimen_{sort}_{indName.toString.replace "." "_"}{idxs}__{tag}"
 
 /-- The relations the total workers of `comp` check and search with, as checker and enumerator
-    modes. -/
+    modes; and its generators' premises, which a total producer may serve (`specimen.preferTotal`). -/
 def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) : TermElabM (List SpecKey) := do
   let mut out : List SpecKey := []
   for (key, _, s) in comp do
-    unless key.deriveSort == .Checker || key.deriveSort == .Enumerator do continue
+    unless key.deriveSort == .Checker || key.deriveSort == .Enumerator || key.deriveSort == .Generator do continue
     for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
       for (step, j) in steps.zipIdx do
         -- a search whose value a later call takes (one of the component's, possibly), and that a
@@ -2565,7 +2565,7 @@ def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) : TermEla
             if !out.contains k then out := out ++ [k]
         let k? : Option SpecKey := match step with
           | .Check (.NonRec (r, _)) _ => some { inductiveName := r, outputIndices := [], deriveSort := .Checker }
-          | .SuchThat vs (.NonRec (r, args)) .Enumerator =>
+          | .SuchThat vs (.NonRec (r, args)) _ =>
             (vs.mapM fun (vt : Name × Option ConstructorExpr) => args.idxOf? (ConstructorExpr.Unknown vt.1)).map fun (is : List Nat) =>
               { inductiveName := r, outputIndices := is.mergeSort, deriveSort := .Enumerator }
           | _ => none
@@ -2591,24 +2591,48 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
       if let some cmd ← liftTermElabM (Specimen.DeriveTotal.decOptDecidableCmd key.inductiveName) then
         try elabCommand cmd; continue catch e => logError e.toMessageData
     let memo ← IO.mkRef ({} : Std.HashMap SpecKey MemoEntry)
-    let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
+    -- (optional: a mode whose schedules cannot be derived, through a premise that is not a
+    -- relation, say, has no total worker)
+    -- (an error logged, not thrown, is one too: the state restored)
+    let saved ← get
+    let errs (st : Command.State) := (st.messages.toList.filter (·.severity == .error)).length
+    let ok ← try
+        let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
+        pure (errs (← get) == errs saved)
+      catch _ => pure false
+    unless ok do
+      set saved
+      if Lean.Option.get (← getOptions) specimen.reportTotal then
+        logInfo m!"{key.inductiveName}{key.outputIndices}: no total worker (its schedules could not be derived)"
+      continue
     let memoV ← memo.get
-    let used := (collectUsedDeps key memoV).toList.filter fun k => match memoV[k]? with
-      | some (MemoEntry.done s) => !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
-      | _ => false
-    for c in computeSpecSCC used memoV do
-      let seenNow ← seen.get
-      let c := c.filter fun k => !seenNow.contains k || k == key
-      let ns ← getCurrNamespace
-      let mod ← getMainModule
-      let members := c.toArray.filterMap fun k => match memoV[k]? with
-        | some (MemoEntry.done s) => some (k, specimenWorkerName k.inductiveName k.outputIndices k.deriveSort ns mod, s)
-        | _ => none
-      if members.isEmpty then continue
-      for (k, _, _) in members do seen.modify (·.insert k)
-      ensureTotalDeps members seen
-      let siblings := members.toList.map fun (k, gn, _) => (k.inductiveName, k.outputIndices, gn, k.deriveSort)
-      Specimen.DeriveTotal.deriveTotals members siblings
+    let used ← (collectUsedDeps key memoV).toList.filterM fun k => do
+      -- (a relation, not a definition such as `LT.lt`)
+      unless ← liftTermElabM (isInductive k.inductiveName) do return false
+      return match memoV[k]? with
+        | some (MemoEntry.done s) => !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
+        | _ => false
+    let saved ← get
+    let ok ← try
+      for c in computeSpecSCC used memoV do
+        let seenNow ← seen.get
+        let c := c.filter fun k => !seenNow.contains k || k == key
+        let ns ← getCurrNamespace
+        let mod ← getMainModule
+        let members := c.toArray.filterMap fun k => match memoV[k]? with
+          | some (MemoEntry.done s) => some (k, specimenWorkerName k.inductiveName k.outputIndices k.deriveSort ns mod, s)
+          | _ => none
+        if members.isEmpty then continue
+        for (k, _, _) in members do seen.modify (·.insert k)
+        ensureTotalDeps members seen
+        let siblings := members.toList.map fun (k, gn, _) => (k.inductiveName, k.outputIndices, gn, k.deriveSort)
+        Specimen.DeriveTotal.deriveTotals members siblings
+      pure (errs (← get) == errs saved)
+    catch _ => pure false
+    unless ok do
+      set saved
+      if Lean.Option.get (← getOptions) specimen.reportTotal then
+        logInfo m!"{key.inductiveName}{key.outputIndices}: no total worker (deriving one failed)"
 
 /-- Compile each SCC component's specs into `(def, instance)` command pairs.
 
@@ -2693,6 +2717,13 @@ def compileSpecComponents (components : List (List SpecKey))
       compMeta.toList.map (fun (k, gn) => (k.inductiveName, k.outputIndices, gn, k.deriveSort))
     let mut defCmds : Array (TSyntax `command) := #[]
     let mut instCmds : Array (TSyntax `command) := #[]
+    -- The total workers its total workers, generators' premises and floors use (`specimen.emitTotal`),
+    -- first: a floor reads which premises have them.
+    if Lean.Option.get (← getOptions) specimen.emitTotal then
+      let comp := compMeta.filterMap fun (key, gn) => match finalMemo[key]? with
+        | some (.done s) => some (key, gn, s)
+        | _ => none
+      ensureTotalDeps comp totalSeen
     -- The component's floor functions first (`specimen.deriveFloors`): its workers' splits call them.
     if Lean.Option.get (← getOptions) specimen.deriveFloors && Lean.Option.get (← getOptions) specimen.sizeSplit
         && Lean.Option.get (← getOptions) specimen.emitBasalt then
@@ -2735,7 +2766,6 @@ def compileSpecComponents (components : List (List SpecKey))
       let comp := compMeta.filterMap fun (key, gn) => match finalMemo[key]? with
         | some (.done s) => some (key, gn, s)
         | _ => none
-      ensureTotalDeps comp totalSeen
       Specimen.DeriveTotal.deriveTotals comp compSiblings
     -- Each spec's code in a task of its own (`specimen.parallelCodegen`), started now that the
     -- component's floors, which the code calls, are in the environment the task copies.

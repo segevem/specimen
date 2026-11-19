@@ -8,6 +8,7 @@ import Batteries.Lean.Expr
 import Specimen.Schedules
 import Specimen.UnificationMonad
 import Specimen.Idents
+import Specimen.ModeProperty
 import Specimen.Utils
 
 namespace MExp
@@ -555,6 +556,16 @@ mutual
 
 end
 
+/-- Under `specimen.preferTotal`, whether the premise `hyp`, searched for its argument `v`, has a total
+    producer (`TotalFor`, at any arguments): a generator then draws `v` from it. -/
+def totalPremise (v : Name) (hyp : HypothesisExpr) : TermElabM Bool := do
+  unless Lean.Option.get (← getOptions) specimen.preferTotal do return false
+  unless Lean.Option.get (← getOptions) specimen.emitTotal do return false
+  let some i := hyp.2.idxOf? (.Unknown v) | return false
+  -- (only where `v` is the argument itself, and nowhere else)
+  unless (hyp.2.filter (· == .Unknown v)).length == 1 do return false
+  Specimen.hasTotalInstance { inductiveName := hyp.1, outputIndices := [i], deriveSort := .Enumerator }
+
 private def nameAndConstructorExprToTypedVar (v : Name × Option ConstructorExpr) : Name × Option Expr :=
   Prod.map id (ToExpr.toExpr <$> ·) v
 
@@ -600,6 +611,14 @@ def scheduleStepToMExp (step : ScheduleStep) (defFuel : MExp) (k : MExp) (output
       -- should share the budget rather than getting the full allocation meant for
       -- independent dependencies.
       let fuel := if hypExpr.1 == targetInductive then sizeExpr else defFuel
+      -- (`specimen.preferTotal`) a generator's premise with a total producer: drawn from it, uniformly
+      if Lean.Option.get (← getOptions) specimen.emitBasalt && ps matches .Generator then
+        if let [(v, ty)] := varsTys then
+          if ← totalPremise v hypExpr then
+            let producer : MExp := .MApp .allExplicit (.MConst ``Specimen.TotalFor.uniform)
+              [.MHole, .MFun [(v, ty.map ToExpr.toExpr)] (hypothesisExprToMExp hypExpr), .MHole, .MHole,
+               .MHole, .MHole]
+            return .MBind monadSort producer typedVars k
       let producer ← constrainedProducer ps varsTys (hypothesisExprToMExp hypExpr) fuel
       if basaltWorkers && ps matches .Enumerator then
         let (args, argTys) := List.unzip varsTys

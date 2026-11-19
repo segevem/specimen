@@ -148,6 +148,39 @@ elab "floor_close" : tactic => withMainContext do
         | simp only [$(mkIdent fl):ident]
         | skip)))
     timeIn "floor_close.align" alignFloorAtoms
+    -- A rule's guard on a premise (`specimen.preferTotal`): a decided check, or that a total
+    -- producer's premise has a value, true by the leaf's hypothesis about the value the branch used.
+    withMainContext do
+      let tgt ← instantiateMVars (← getMainTarget)
+      let condsRef ← IO.mkRef (#[] : Array Expr)
+      Meta.forEachExpr tgt fun e => do
+        if e.isAppOfArity ``ite 5 then condsRef.modify (·.push (e.getArg! 1))
+      let conds ← condsRef.get
+      let mut pfs : Array Term := #[]
+      for c in conds do
+        if c.hasLooseBVars then continue
+        let c' ← whnfR c
+        -- `TotalFor.nonempty (P := p) = true`, by a hypothesis `p x`
+        if c'.isAppOfArity ``Eq 3 && (c'.getArg! 1).isAppOfArity ``Specimen.TotalFor.nonempty 3 then
+          let ne := c'.getArg! 1
+          let p := ne.getArg! 1
+          for d in ← getLCtx do
+            if d.isImplementationDetail then continue
+            let x ← mkFreshExprMVar (ne.getArg! 0)
+            let s ← saveState
+            if ← isDefEq d.type (p.beta #[x]) then
+              let pf ← mkAppOptM ``Specimen.TotalFor.nonempty_of #[ne.getArg! 0, p, ne.getArg! 2, ← instantiateMVars x, d.toExpr]
+              pfs := pfs.push (← Term.exprToSyntax pf)
+              break
+            s.restore
+        else if ← isProp c then
+          for d in ← getLCtx do
+            if d.isImplementationDetail then continue
+            if ← isDefEq d.type c then
+              pfs := pfs.push (← Term.exprToSyntax d.toExpr)
+              break
+      unless pfs.isEmpty do
+        evalTactic (← `(tactic| try simp only [$[$pfs:term],*, ↓reduceIte, ite_true] at ⊢))
     -- The guards the branch refuted (`¬ x = y`): the floor's guard on each reduces.
     withMainContext do
       let mut ids : Array Term := #[]
