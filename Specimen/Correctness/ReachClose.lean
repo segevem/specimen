@@ -1228,11 +1228,46 @@ def doomedVerdict? (g : MVarId) : MetaM (Option Expr) := g.withContext do
     return some P
   return none
 
-/-- Make the choices the reach walk left (see the module docstring), with facts `t, …`. -/
+/-- Make the choices the reach walk left (see the module docstring), with facts `t, …`: `reach_close_core`,
+    and where it fails on a goal with a `match` stuck on a variable (a match tree's split deeper than a
+    rule's own pattern, the rule in every arm), that match split, each case closed in turn. -/
 syntax "reach_close" (" [" term,* "]")? : tactic
 
+/-- `reach_close` without the split. -/
+syntax "reach_close_core" (" [" term,* "]")? : tactic
+
+/-- A `match` in `g`'s goal on a variable, which no choice makes reduce. -/
+def stuckMatch? (g : MVarId) : MetaM (Option Expr) := g.withContext do
+  let ty ← instantiateMVars (← g.getType)
+  let r ← IO.mkRef (none : Option Expr)
+  Meta.forEachExpr ty fun e => do
+    if (← r.get).isSome then return
+    if let some app ← matchMatcherApp? e then
+      if app.discrs.any (·.isFVar) then r.set (some e)
+  r.get
+
 elab_rules : tactic
-  | `(tactic| reach_close $[[$ts,*]]?) => withMainContext do
+  | `(tactic| reach_close $[[$ts,*]]?) => do
+    let g ← getMainGoal
+    let s ← saveState
+    -- (a failure is thrown, or the goal admitted with its error logged)
+    let failed ← try
+        evalTactic (← `(tactic| reach_close_core $[[$ts,*]]?))
+        pure (← instantiateMVars (mkMVar g)).hasSyntheticSorry
+      catch e => if (← stuckMatch? g).isSome then pure true else throw e
+    if failed then
+      let some m ← stuckMatch? g | return
+      s.restore
+      let gs ← Lean.Meta.Split.splitMatch g m
+      for g' in gs do
+        if (← IO.getEnv "SPECIMEN_REACH_SPLIT").isSome then
+          IO.eprintln s!"=== SPLIT CASE\n{(← Meta.ppGoal g').pretty.take 3000}"
+        setGoals [g']
+        evalTactic (← `(tactic| reach_close $[[$ts,*]]?))
+      setGoals []
+
+elab_rules : tactic
+  | `(tactic| reach_close_core $[[$ts,*]]?) => withMainContext do
     -- a fact named is taken as its constant, not elaborated: a polymorphic one's instance arguments
     -- (`[DecidableEq α]`) have nothing to be synthesized from until it is applied
     let facts ← (ts.map (·.getElems) |>.getD #[]).filterMapM fun t => do

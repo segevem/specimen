@@ -927,7 +927,7 @@ private def producerListTerm (sort : DeriveSort) (xs : Array (TSyntax `term)) : 
   | some ts => `([$ts,*])
   | none => `(List.filterMap (fun o => o) [$xs,*])
 
-/-- A rule of a size pool, for `matchTreeBodies`: its constructor, schedule, and whether it recurses. -/
+/-- A rule of a size pool, for `trieBodies`: its constructor, schedule, and whether it recurses. -/
 private structure PoolRule where
   ctor : Name
   steps : List ScheduleStep
@@ -936,7 +936,7 @@ private structure PoolRule where
 
 private instance : Inhabited PoolRule := ⟨{ ctor := .anonymous, steps := [], sort := .CheckerSchedule, isRec := false }⟩
 
-/-- What `matchTreeBodies` compiles a tree with. -/
+/-- What `trieBodies` compiles a trie with. -/
 private structure TreeCtx where
   deriveSort : DeriveSort
   rules : Array PoolRule
@@ -952,77 +952,303 @@ private def TreeCtx.leafRule (cx : TreeCtx) (i : Nat) (st : List ScheduleStep) (
     | other => other
   { r with steps := st, sort }
 
-mutual
-/-- An arm's branches in a pool: its rules' (in the `size = 0` pool, the recursive ones' truncations). -/
-private partial def armItems (cx : TreeCtx) (base : Bool) (ts : List Specimen.DeriveTotal.Tree) :
-    TermElabM (Array (TSyntax `term) × Array Truncation) := do
-  let mut out : Array (TSyntax `term) := #[]
-  let mut tr : Array Truncation := #[]
-  for t in ts do
-    match t with
-    | Specimen.DeriveTotal.Tree.leaf i st os =>
+/-- The paths a coverage trie splits at. -/
+private partial def triePaths : PatternCoverage.CoverageTree → List (List Nat)
+  | .leaf .. => []
+  | .node _ _ path bs => path :: bs.flatMap fun (_, t) => triePaths t
+
+/-- Its leaves' entries, counted (each rule once per leaf that it covers). -/
+private partial def trieEntries : PatternCoverage.CoverageTree → Nat
+  | .leaf _ rs => rs.length
+  | .node _ _ _ bs => bs.foldl (fun acc (_, t) => acc + trieEntries t) 0
+
+/-- A literal branch of the trie (`"s"`, `'c'`) as a pattern. -/
+private def trieLiteral? (n : Name) : Option (TSyntax `term) :=
+  match n with
+  | .str .anonymous s =>
+    if s.startsWith "\"" && s.endsWith "\"" && s.length ≥ 2 then
+      some ⟨Syntax.mkStrLit ((s.drop 1).dropRight 1).toString⟩
+    else if s.startsWith "'" && s.endsWith "'" && s.length == 3 then
+      some ⟨Syntax.mkCharLit (s.get ⟨1⟩)⟩
+    else none
+  | _ => none
+
+/-- What a leaf's pattern `cp` decides of a rule's pattern `p` at `path`: `p`'s variables with their
+    paths, and what is left to match (a sub-pattern at a path `cp` leaves open, a field the trie's
+    match binds); `none` if `cp` contradicts `p`, or `p` goes through a structure's constructor (Lean
+    compiles a match on it to projections, and the rule's own match is what relates the input to its
+    fields). -/
+private partial def trieImplies (env : Environment) (cp : PatternCoverage.CovPattern) (p : Pattern)
+    (path : List Nat) : Option (List (Name × List Nat) × List (List Nat × Pattern)) :=
+  -- (a sub-pattern the leaf leaves open: matched on its field)
+  let open? : Bool := match cp with | .ctr .. => false | _ => true
+  match p with
+  | .UnknownPattern u =>
+    if env.isConstructor u then
+      match cp with
+      | .ctr c [] => if c == u then some ([], []) else none
+      | _ => if open? && !path.isEmpty then some ([], [(path, p)]) else none
+    else some ([(u, path)], [])
+  | .CtorPattern c args =>
+    match env.find? c with
+    | some (.ctorInfo ci) =>
+      if (match env.find? ci.induct with
+          | some (.inductInfo ii) => ii.ctors.length == 1 && ii.numIndices == 0 && !ii.isRec
+          | _ => false) then none else
+      match cp with
+      | .ctr c' subs =>
+        if c' != c then none else
+        -- (a pattern's arguments: the fields, or the parameters and the fields)
+        let fields := if args.length == ci.numParams + ci.numFields then args.drop ci.numParams else args
+        if fields.length != subs.length then none else
+        (fields.zip subs).zipIdx.foldl (init := some ([], [])) fun acc ((q, cq), j) => do
+          let (a, r) ← acc
+          let (b, r') ← trieImplies env cq q (path ++ [j])
+          return (a ++ b, r ++ r')
+      | _ => if open? && !path.isEmpty then some ([], [(path, p)]) else none
+    | _ => none
+  | .LitPattern _ => if open? && !path.isEmpty then some ([], [(path, p)]) else none
+
+/-- The variable the trie binds at `path`: an input's own name, a field its parent's with `_tj`. -/
+private partial def trieVar (argNames : List Name) : List Nat → Name
+  | [] => `_root
+  | [i] => argNames.getD i (Name.mkSimple s!"arg_{i}")
+  | path => Name.mkSimple s!"{trieVar argNames path.dropLast}_t{path.getLast!}"
+
+/-- A rule at a leaf of the trie, its leading matches on what the leaf's path decides dropped, the
+    variables they bound renamed to the trie's (`trieVar`), with the paths it then needs named. Stops
+    at the first match the leaf does not decide. -/
+private def trieStrip (env : Environment) (argNames : List Name) (leafPat : PatternCoverage.CovPattern)
+    (steps : List ScheduleStep) (outs : List ConstructorExpr) :
+    List ScheduleStep × List ConstructorExpr × List (List Nat) := Id.run do
+  let mut st := steps
+  let mut os := outs
+  let mut need : List (List Nat) := []
+  -- (what is bound so far, each with its path: the inputs, then what the dropped matches bound)
+  let mut vs : List (List Nat × Name) := argNames.zipIdx.map fun (n, i) => ([i], n)
+  -- (a leading match on what is bound that the leaf cannot take: a structure's, or one on a value the
+  -- leaf leaves open)
+  let mut blocked := false
+  repeat
+    match st with
+    | .Match e x p :: rest =>
+      let some path := (vs.find? (·.2 == x)).map (·.1) | break
+      -- (the match at the root itself is what the leaf leaves open: kept as it is)
+      let some (binds, open_) := trieImplies env (PatternCoverage.patternAtPath leafPat path) p path
+        | blocked := true; break
+      if open_.any (·.1 == path) then blocked := true; break
+      let σl := binds.map fun (v, q) => (v, trieVar argNames q)
+      let σ (n : Name) : Name := (σl.lookup n).getD n
+      -- (what is left: a match on each open field, then the rest)
+      let residual := open_.map fun (q, p') => ScheduleStep.Match e (trieVar argNames q) (Specimen.DeriveTotal.renPat σ p')
+      st := residual ++ rest.map (Specimen.DeriveTotal.renStep σ)
+      os := os.map (Specimen.DeriveTotal.renCE σ)
+      need := need ++ binds.map (·.2) ++ open_.map (·.1)
+      vs := vs ++ binds.map (fun (_, q) => (q, trieVar argNames q)) ++ open_.map fun (q, _) => (q, trieVar argNames q)
+      -- (the residual matches stay, the rule's leading matches now: not read again)
+      unless residual.isEmpty do break
+    | _ => break
+  -- (all or nothing: a leading match on what is bound left, a structure's or one the leaf leaves
+  -- open, and the rule keeps its own matches, every one of them, as the flat list has it)
+  if blocked then return (steps, outs, [])
+  return (st, os, need)
+
+/-- The name a branch several leaves share is bound to: its constructor's (`branch_TVar`), with its
+    index if another rule of the pool has the same short name. -/
+private def trieBranch (rules : Array PoolRule) (i : Nat) : Name :=
+  let short (n : Name) : String := match n with | .str _ s => s | _ => toString n
+  let s := short rules[i]!.ctor
+  if (rules.toList.filter fun r => short r.ctor == s).length > 1 then Name.mkSimple s!"branch_{s}_{i}"
+  else Name.mkSimple s!"branch_{s}"
+
+/-- A size pool's body from its rules' coverage trie (`PatternCoverage.coverPatterns`): a `match`
+    at each of the trie's splits, on the input (`vars`, by path) or on the field of it an enclosing
+    match bound, and at each leaf the sort's combinator over the rules that cover it, as the flat list
+    has them (their own matches, guards and weights): the rules a leaf leaves out are those whose
+    patterns refute it, so where a branch that fails is retried, the choice among the rest is the
+    flat list's. -/
+private partial def trieTerm (cx : TreeCtx) (base : Bool) (argNames : List Name)
+    (used : List (List Nat)) (extras : Array (TSyntax `term)) (shared : List Nat := []) :
+    PatternCoverage.CoverageTree → TermElabM (TSyntax `term)
+  | .leaf leafPat ruleNames => do
+    let mut out : Array (TSyntax `term) := #[]
+    let mut tr : Array Truncation := #[]
+    for h : i in [:cx.rules.size] do
+      let r0 := cx.rules[i]
+      unless ruleNames.contains r0.ctor do continue
+      -- (its matches the path decides dropped: its guard the rest of them)
+      let outs0 := match r0.sort with | .ProducerSchedule _ conc => conc | _ => []
+      let (st, os, _) := trieStrip (← getEnv) argNames leafPat r0.steps outs0
+      if (← IO.getEnv "SPECIMEN_TRIE_STATS").isSome then
+        IO.eprintln s!"=== STRIP {r0.ctor}: {r0.steps.length} → {st.length} steps; leaf {PatternCoverage.ppCovPattern leafPat}; first {match r0.steps with | .Match _ x p :: _ => s!"{x} {repr p}" | _ => "-"}"
       let r := cx.leafRule i st os
       if base && r.isRec then
-        -- (from the whole schedule: the truncation matches the conclusion itself)
-        -- (and without its input guard: the arm's match has decided it)
-        if let some t ← cx.trunc cx.rules[i]! then tr := tr.push { t with guard? := none }
-      else out := out.push (← cx.compile r)
-    | Specimen.DeriveTotal.Tree.node e' s' arms' wc' =>
-      let inner ← nodeTerm cx base e' s' arms' wc' #[]
-      out := out.push (← match cx.deriveSort with
-        | .Checker | .Theorem => `(fun (_ : Unit) => $inner)
-        | _ => enumeratorBranch inner)
-  return (out, tr)
-
-/-- A node: one `match` on its input, the combinator over each arm's branches and `extras`. -/
-private partial def nodeTerm (cx : TreeCtx) (base : Bool) (e : Explicit) (s : Name)
-    (arms : List (Pattern × List Specimen.DeriveTotal.Tree)) (wc : Bool)
-    (extras : Array (TSyntax `term)) : TermElabM (TSyntax `term) := do
-  let combinator := cx.combinator
-  let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
-  for (p, ts) in arms do
-    let (out, tr) ← armItems cx base ts
-    -- (under input dispatch the list builder reads `some`/guarded branches; the arm's need no guard)
-    let some' (xs : Array (TSyntax `term)) : TermElabM (Array (TSyntax `term)) := do
-      if ← dispatching cx.deriveSort then xs.mapM fun x => `(some $x) else pure xs
-    let pool := (← some' out) ++ (← truncationPool cx.deriveSort tr) ++ (← some' extras)
-    alts := alts.push (← `(Lean.Parser.Term.matchAltExpr|
-      | $(← MExp.compilePattern e p) => $combinator $(← producerListTerm cx.deriveSort pool)))
-  if wc then
+        if let some t ← cx.trunc r then tr := tr.push t
+      -- (a rule several leaves have unchanged: bound once, above the trie, `trieBodies`)
+      else if shared.contains i then out := out.push (← guardIf cx.deriveSort r.steps (mkIdent (trieBranch cx.rules i)))
+      else out := out.push (← guardIf cx.deriveSort r.steps (← cx.compile r))
     let ex ← if ← dispatching cx.deriveSort then extras.mapM fun x => `(some $x) else pure extras
-    alts := alts.push (← `(Lean.Parser.Term.matchAltExpr|
-      | _ => $combinator $(← producerListTerm cx.deriveSort ex)))
-  `(match $(mkIdent s):ident with $alts:matchAlt*)
-end
+    let pool := out ++ (← truncationPool cx.deriveSort tr) ++ ex
+    `($(cx.combinator) $(← producerListTerm cx.deriveSort pool))
+  | .node _ _ path branches => do
+    -- (the root, the relation's own application: its arguments the inputs)
+    if path.isEmpty then
+      let [(_, t)] := branches | throwError "matchTrees: a trie whose root splits"
+      return ← trieTerm cx base argNames used extras shared t
+    let x := trieVar argNames path
+    let env ← getEnv
+    -- (the arms that are leaves of the same rules, the most of them: one default arm, `_`; a split
+    -- whose arms all are, none. Not with a literal's `_` arm of its own.)
+    let key (t : PatternCoverage.CoverageTree) : Option (List Name) := match t with
+      | .leaf _ rs => some rs
+      | _ => none
+    let keys := branches.filterMap fun (_, t) => key t
+    let dflt? : Option (List Name) :=
+      if branches.any (·.1 == `_otherLit) then none else
+      keys.foldl (init := none) fun best k =>
+        let n := (keys.filter (· == k)).length
+        match best with
+        | some b => if n > (keys.filter (· == b)).length then some k else best
+        | none => if n ≥ 2 then some k else none
+    let isDflt (t : PatternCoverage.CoverageTree) : Bool := dflt?.isSome && key t == dflt?
+    if let some (_, t) := branches.find? (isDflt ·.2) then
+      if branches.all (isDflt ·.2) then return ← trieTerm cx base argNames used extras shared t
+    let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+    for (c, t) in branches do
+      if isDflt t then continue
+      if c == `_otherLit then
+        alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => $(← trieTerm cx base argNames used extras shared t)))
+      else if let some lit := trieLiteral? c then
+        alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $lit => $(← trieTerm cx base argNames used extras shared t)))
+      else
+        let ci ← getConstInfoCtor c
+        let holes ← (List.range ci.numParams).toArray.mapM fun _ => `(_)
+        let mut fields : Array (TSyntax `term) := #[]
+        for j in [:ci.numFields] do
+          let q := path ++ [j]
+          if used.contains q then fields := fields.push (← `($(mkIdent (trieVar argNames q)):ident))
+          else fields := fields.push (← `(_))
+        let _ := env
+        -- (`C f…` where its fields are explicit, as the rules write it: `@C _ … f…`, its parameters
+        -- holes, makes the arm's expected type come too late for an output its draw gives at an
+        -- abbreviation's unfolding, `Attr` as `String`)
+        let explicitFields ← forallTelescopeReducing ci.type fun xs _ =>
+          (xs.extract ci.numParams xs.size).allM fun x => return (← x.fvarId!.getBinderInfo).isExplicit
+        let pat ← if explicitFields then `($(mkIdent c) $fields*) else `(@$(mkIdent c) $holes* $fields*)
+        alts := alts.push (← `(Lean.Parser.Term.matchAltExpr|
+          | $pat => $(← trieTerm cx base argNames used extras shared t)))
+    if let some (_, t) := branches.find? (isDflt ·.2) then
+      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => $(← trieTerm cx base argNames used extras shared t)))
+    `(match $(mkIdent x):ident with $alts:matchAlt*)
 
-/-- `specimen.matchTrees`: each size pool's body with the rules' leading input matches joined into one
-    `match` per input (`DeriveTotal.build`: the total workers' decision tree), the sort's combinator
-    over each arm's rules. An input reaches the rules whose patterns it matches, as the flat list's
-    rules would match or fail on it, so a checker answers, an enumerator enumerates and a generator
-    weighs as before; the `size = 0` pool keeps its truncation (each arm its recursive rules'
-    truncation branches, and the checker's and enumerator's unconditional failsafe in every arm and
-    the wildcard). `none` (the flat lists) when there is no single match to join at the top, or, for a
-    generator, when an arm nests one (a nested match's weight is not its matching rules'). -/
-private def matchTreeBodies (rules : Array PoolRule) (deriveSort : DeriveSort)
+/-- The rules that several leaves have unchanged (nothing of theirs `trieStrip` drops), each with how
+    many: those `trieBodies` binds once. -/
+private partial def trieShared (env : Environment) (argNames : List Name) (rules : Array PoolRule) :
+    PatternCoverage.CoverageTree → List Nat
+  | .leaf pat names => (List.range rules.size).filter fun i =>
+      let r := rules[i]!
+      names.contains r.ctor &&
+        let outs := match r.sort with | .ProducerSchedule _ conc => conc | _ => []
+        (trieStrip env argNames pat r.steps outs).1.length == r.steps.length
+  | .node _ _ _ bs => bs.flatMap fun (_, t) => trieShared env argNames rules t
+
+/-- The paths the rules' dropped matches bind (`trieStrip`), at every leaf. -/
+private partial def trieNeeds (env : Environment) (argNames : List Name) (rules : Array PoolRule) :
+    PatternCoverage.CoverageTree → List (List Nat)
+  | .leaf pat names => rules.toList.filter (names.contains ·.ctor) |>.flatMap fun r =>
+      let outs := match r.sort with | .ProducerSchedule _ conc => conc | _ => []
+      (trieStrip env argNames pat r.steps outs).2.2
+  | .node _ _ _ bs => bs.flatMap fun (_, t) => trieNeeds env argNames rules t
+
+/-- A checker's trie with only the splits every rule under them decides: a split where some rule has
+    a variable (copied into every arm) collapses into one leaf of the rules below it. A checker's
+    completeness proof does not split on the case's variables, which such a split would need. -/
+private partial def trieDecidedOnly (pats : List (Name × PatternCoverage.CovPattern)) (minDepth : Nat := 0) :
+    PatternCoverage.CoverageTree → PatternCoverage.CoverageTree
+  | t@(.leaf ..) => t
+  | .node pat rules path bs =>
+    let below := (PatternCoverage.collectLeaves (.node pat rules path bs)).flatMap (·.2) |>.eraseDups
+    let decided := path.length < minDepth || below.all fun r => match pats.lookup r with
+      | some rp => match PatternCoverage.patternAtPath rp path with
+        | .ctr .. => true
+        | _ => false
+      | none => false
+    if decided then .node pat rules path (bs.map fun (c, t) => (c, trieDecidedOnly pats minDepth t))
+    else .leaf pat (pats.filterMap fun (r, _) => if below.contains r then some r else none)
+
+/-- A trie without its splits on a structure-like type's one constructor, or below them: each such
+    split, a leaf of the rules below it. The split decides nothing, and Lean compiles a match on
+    such a value to projections, so the walks cannot see the input as the constructor's application
+    that a rule's conclusion is. -/
+private partial def trieNoStructures (env : Environment) (pats : List (Name × PatternCoverage.CovPattern)) :
+    PatternCoverage.CoverageTree → PatternCoverage.CoverageTree
+  | t@(.leaf ..) => t
+  | .node pat rules path bs =>
+    let structural := !path.isEmpty && bs.any fun (c, _) => match env.find? c with
+      | some (.ctorInfo ci) => match env.find? ci.induct with
+        | some (.inductInfo ii) => ii.ctors.length == 1 && ii.numIndices == 0 && !ii.isRec
+        | _ => false
+      | _ => false
+    if structural then
+      let below := (PatternCoverage.collectLeaves (.node pat rules path bs)).flatMap (·.2) |>.eraseDups
+      .leaf pat (pats.filterMap fun (r, _) => if below.contains r then some r else none)
+    else .node pat rules path (bs.map fun (c, t) => (c, trieNoStructures env pats t))
+
+/-- `specimen.matchTrees`: each size pool's body as its rules' coverage trie (`trieTerm`), the
+    relation's input arguments named `argNames`; `none` (the flat lists) when no rule constrains an
+    input, or when the trie would repeat the rules too often (`8×` their number in all). -/
+private def trieBodies (rules : Array PoolRule) (deriveSort : DeriveSort) (rel : Name)
+    (outputIndices : List Nat) (argNames : List Name)
     (compile : PoolRule → TermElabM (TSyntax `term))
     (trunc : PoolRule → TermElabM (Option Truncation))
     (failsafe? : Option (TSyntax `term)) :
     TermElabM (Option (TSyntax `term × TSyntax `term)) := do
   unless specimen.matchTrees.get (← getOptions) do return none
-  let env ← getEnv
-  let items := rules.toList.zipIdx.map fun (r, i) =>
-    let outs := match r.sort with | .ProducerSchedule _ conc => conc | _ => []
-    let fr := Specimen.DeriveTotal.freshen env i { ctor := r.ctor, steps := r.steps, outs }
-    (i, fr.steps, fr.outs)
-  let forest := Specimen.DeriveTotal.build env items
-  let [Specimen.DeriveTotal.Tree.node e s arms wildcard] := forest | return none
-  if deriveSort == .Generator &&
-      arms.any (fun (_, ts) => ts.any fun | Specimen.DeriveTotal.Tree.node .. => true | _ => false) then
-    return none
+  let indInfo ← getConstInfoInduct rel
+  let mut patterns : List (Name × PatternCoverage.CovPattern) := []
+  for r in rules do
+    let ci ← getConstInfoCtor r.ctor
+    let pat ← forallTelescopeReducing ci.type fun _ concl =>
+      PatternCoverage.conclusionToCovPattern rel concl outputIndices indInfo.numParams
+    patterns := patterns ++ [(r.ctor, pat)]
+  let numArgs := indInfo.numParams + indInfo.numIndices
+  let initPat := PatternCoverage.CovPattern.ctr rel ((List.range numArgs).map fun i =>
+    if outputIndices.contains i then .output else .wild)
+  let tree ← PatternCoverage.coverPatterns patterns initPat
+  let tree := trieNoStructures (← getEnv) patterns tree
+  -- (a checker's splits, all decided; a producer's below its inputs: a rule's own pattern variable
+  -- refined by a split its proofs do not follow)
+  let tree := trieDecidedOnly patterns (if deriveSort == .Checker then 1 else 2) tree
+  let paths := triePaths tree
+  if (← IO.getEnv "SPECIMEN_TRIE_STATS").isSome then
+    IO.eprintln s!"=== TRIE {rel}{outputIndices} {repr deriveSort}: {rules.size} rules, {(PatternCoverage.collectLeaves tree).length} leaves, \
+      {trieEntries tree} entries, {paths.length} splits, depth {paths.foldl (fun a p => max a p.length) 0}"
+  if paths.all (·.isEmpty) then return none
+  if trieEntries tree > 8 * rules.size then return none
+  -- (the fields named: where the trie splits, and what a rule's dropped matches bound)
+  let used := paths ++ trieNeeds (← getEnv) argNames rules tree
   let cx : TreeCtx := { deriveSort, rules, compile, trunc, combinator := ← producerCombinator deriveSort }
   let extras := match failsafe? with | some f => #[f] | none => #[]
-  let baseBody ← nodeTerm cx true e s arms wildcard extras
-  let inductiveBody ← nodeTerm cx false e s arms wildcard #[]
+  -- (the branches several leaves share, bound once: `let branch_i := …` above the match)
+  let occ := trieShared (← getEnv) argNames rules tree
+  -- (a producer's only under Basalt, where its branches are at the worker's monad, `G`)
+  let basalt := specimen.emitBasalt.get (← getOptions)
+  let shared := if !basalt && !(deriveSort == .Checker || deriveSort == .Theorem) then [] else
+    (List.range rules.size).filter fun i => (occ.filter (· == i)).length ≥ 2
+  let bind (base : Bool) (body : TSyntax `term) : TermElabM (TSyntax `term) := do
+    let mut t := body
+    for i in shared.reverse do
+      let r := rules[i]!
+      if base && r.isRec then continue
+      -- (a producer's branch at the worker's monad: a `let` has no expected type to read it from,
+      -- and a draw at an abbreviation's unfolding, `String` for `Attr`, would fix it wrongly)
+      let v ← compile r
+      t ← if deriveSort == .Checker || deriveSort == .Theorem then
+          `(let $(mkIdent (trieBranch rules i)):ident := $v; $t)
+        else `(let $(mkIdent (trieBranch rules i)):ident : Nat × (Unit → $(basaltGenVar) _) := $v; $t)
+    return t
+  let baseBody ← bind true (← trieTerm cx true argNames used extras (shared.filter fun i => !rules[i]!.isRec) tree)
+  let inductiveBody ← bind false (← trieTerm cx false argNames used #[] shared tree)
   return some (baseBody, inductiveBody)
 
 /-- Produces an instance of a typeclass for a constrained producer (either `ArbitrarySizedSuchThat` or `EnumSizedSuchThat`).
@@ -1736,7 +1962,8 @@ def compileInductiveSchedule (indSched : InductiveSchedule)
         if Lean.Option.get (← getOptions) specimen.emitBasalt then pure none
         else pure (some (← `($failFn $(mkIdent ``Gen.outOfFuelError))))
       | .Generator => pure none
-    let bodies? ← matchTreeBodies poolRules key.deriveSort
+    let bodies? ← trieBodies poolRules key.deriveSort key.inductiveName key.outputIndices
+      ((List.range (indSched.argNames.length)).map fun i => indSched.argNames.getD i (Name.mkSimple s!"arg_{i}"))
       (fun r => compileWeightedProducer (r.steps, r.sort) outputType key.deriveSort
         freshFuelPrimeName freshSizePrimeName key.inductiveName
         weightFnIdent modifierIdent r.ctor key.outputIndices (lookupCtorBadness r.ctor) r.isRec freshSize'
@@ -2548,7 +2775,8 @@ def specimenWorkerName (indName : Name) (outIdxs : List Nat) (ds : DeriveSort)
 def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) : TermElabM (List SpecKey) := do
   let mut out : List SpecKey := []
   for (key, _, s) in comp do
-    unless key.deriveSort == .Checker || key.deriveSort == .Enumerator || key.deriveSort == .Generator do continue
+    unless key.deriveSort == .Checker || key.deriveSort == .Enumerator ||
+        (key.deriveSort == .Generator && specimen.preferTotal.get (← getOptions)) do continue
     for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
       for (step, j) in steps.zipIdx do
         -- a search whose value a later call takes (one of the component's, possibly), and that a

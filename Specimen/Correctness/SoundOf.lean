@@ -211,6 +211,9 @@ elab_rules : tactic | `(tactic| ctor_leaf) => withMainContext do
       replaceMainGoal (gs.map (·.mvarId)).toList
       split := true
     if split then evalTactic (← `(tactic| try dsimp only at *))
+  -- An equation between two constructors' applications (a rule's own match on an input that a match
+  -- tree has already taken apart, `(a, b) :: t = (k, v) :: r`): into its components' equations.
+  evalTactic (← `(tactic| try injections))
   evalTactic (← `(tactic| try subst_vars))
   ctorLeafCore true
 
