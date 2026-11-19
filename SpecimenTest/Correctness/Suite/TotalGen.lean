@@ -68,15 +68,45 @@ inductive Entry : KV → Nat → Nat → Prop where
 inductive SumOf : KV → Nat → Prop where
   | mk (m : KV) (k v : Nat) : Entry m k v → SumOf m (k + v)
 
+set_option specimen.parallelProofs false in
 set_option specimen.emitSound true in
 set_option specimen.emitComplete true in
 derive_mutual generator (fun m => ∃ n, SumOf m n)
+
+/-! A hand-written total producer and no derived one: a derived generator's premise reaches it
+    through the adapter (`instBacktrackGenForOfTotal`), whose laws its proofs use. -/
+inductive Small : Nat → Prop where
+  | one : Small 1
+  | two : Small 2
+
+instance : Specimen.TotalFor Nat Small where
+  run := Specimen.Total.orElse (pure 1) (pure 2)
+  run_holds Q := by
+    simp only [Specimen.Total.holds_orElse, Specimen.LawfulHolds.holds_pure]
+    exact ⟨fun h => h.elim (fun h => ⟨1, .one, h⟩) (fun h => ⟨2, .two, h⟩),
+      fun ⟨x, hx, h⟩ => by cases hx <;> simp_all⟩
+
+inductive Twice : Nat → Prop where
+  | mk (n : Nat) : Small n → Twice (n + n)
+
+set_option specimen.parallelProofs false in
+set_option specimen.preferTotal false in
+set_option specimen.emitSound true in
+set_option specimen.emitComplete true in
+derive_mutual generator (∃ n, Twice n)
 
 end Suite.TotalGen
 
 open Lean Elab Command in
 run_cmd do
   let env ← getEnv
+  let some (t, _) := env.constants.map₂.toList.find? fun (n, _) =>
+      (`Suite.TotalGen).isPrefixOf n && n.getString!.startsWith "specimen_gen_Suite_TotalGen_Twice"
+    | throwError "no Twice worker"
+  for l in [t ++ `sound, t ++ `complete] do
+    unless env.contains l do throwError "{l} not proved"
+    let axs ← Lean.collectAxioms l
+    unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do throwError "{l} depends on {axs}"
   let some (n, _) := env.constants.map₂.toList.find? fun (n, _) =>
       (`Suite.TotalGen).isPrefixOf n && n.getString!.startsWith "specimen_gen_Suite_TotalGen_SumOf_1"
     | throwError "no SumOf worker"
