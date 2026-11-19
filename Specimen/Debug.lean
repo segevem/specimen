@@ -144,13 +144,14 @@ register_option specimen.deriveFloors : Bool := {
   descr := "under specimen.sizeSplit, derive each generator's floor function and use it in the split"
 }
 
-/-- When true, `derive_mutual` also derives a **total** checker `W.dec : inputs → Bool` for each
-    checker it can (`Specimen.DeriveTotal`): no fuel and no size, its termination checked by Lean, with
-    its law `W.dec_iff : W.dec ins = true ↔ R ins` and a `Decidable` instance. A checker it cannot keeps
-    only its fuelled worker. Off by default. -/
+/-- When true, `derive_mutual` also derives a **total** worker for each checker and enumerator it can
+    (`Specimen.DeriveTotal`): no fuel and no size, its termination checked by Lean. A checker's is
+    `W.dec : inputs → Bool`, with `W.dec_iff` and a `Decidable` instance; an enumerator's, a program at
+    any monad `W.run` (`Specimen.TotalFor`), with `W.run_holds` and a `TotalFor` instance. One it
+    cannot keeps only its fuelled worker. Off by default. -/
 register_option specimen.emitTotal : Bool := {
   defValue := false
-  descr := "derive total checkers (no fuel, no size) with their laws and Decidable instances, where a termination argument is found"
+  descr := "derive total checkers and enumerators (no fuel, no size) with their laws and Decidable/TotalFor instances, where a termination argument is found"
 }
 
 /-- When true, `derive_mutual` reports, for each checker, whether it got a total worker, and why not. -/

@@ -2552,7 +2552,7 @@ def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) : TermEla
     for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
       for (step, j) in steps.zipIdx do
         -- a search whose value a later call takes (one of the component's, possibly), and that a
-        -- size summary bounds, decides its premise again (`EnumAny.anyD`): the relation's checker too
+        -- size summary bounds, decides its premise again (`TotalFor.anyD`): the relation's checker too
         if let .SuchThat [(v, _)] (.NonRec (r, _)) .Enumerator := step then
           let later := steps.drop (j + 1) |>.any fun
             | .Check (.Rec _ as) _ | .Check (.MutRec _ as) _

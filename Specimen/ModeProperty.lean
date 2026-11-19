@@ -1,6 +1,6 @@
 import Specimen.Schedules
 import Specimen.SizeChange
-import Specimen.EnumAny
+import Specimen.TotalFor
 
 /-!
 # Properties of derived modes
@@ -130,17 +130,17 @@ end ModeProperty
 
 /-! ## Finiteness -/
 
-/-- Whether `key` has a total instance: `Decidable` for a checker, `EnumAny` for an enumerator (of
+/-- Whether `key` has a total instance: `Decidable` for a checker, `TotalFor` for an enumerator (of
     the tuple of its outputs, for several), at any arguments, which are left opaque. -/
 def hasTotalInstance (key : SpecKey) : MetaM Bool := do
   let synthOpaque (ty : Expr) : MetaM Bool := do
     let ty ← instantiateMVars ty
     withNewMCtxDepth do return (← synthInstance? ty).isSome
-  -- (`EnumAny ty p` built by hand: its universe unified with `ty`'s, which `mkAppM` will not leave open)
+  -- (`TotalFor ty p` built by hand: its universe unified with `ty`'s, which `mkAppM` will not leave open)
   let enumAny (ty p : Expr) : MetaM Expr := do
     let v ← mkFreshLevelMVar
     unless ← isDefEq (← inferType ty) (mkSort (.succ v)) do throwError "not a type"
-    return mkApp2 (.const ``Specimen.EnumAny [v]) ty p
+    return mkApp2 (.const ``Specimen.TotalFor [v]) ty p
   try
     withNewMCtxDepth do
       let info ← getConstInfo key.inductiveName

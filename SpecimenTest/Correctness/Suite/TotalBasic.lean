@@ -100,6 +100,8 @@ inductive Lookup : Nat → KV → Nat → Prop where
 derive_mutual enumerator (fun k m => ∃ v, Lookup k m v)
 
 #guard decide (∃ v, Lookup 2 ⟨[(1, 5), (2, 7)]⟩ v) && !decide (∃ v, Lookup 3 ⟨[(1, 5), (2, 7)]⟩ v)
+-- the same program, listing its values
+#guard Specimen.TotalFor.all (P := (Lookup 1 ⟨[(1, 5), (2, 7), (1, 9)]⟩ ·)) == [5, 9]
 
 /-! A checker that searches with it. -/
 inductive PosAt : Nat → KV → Prop where
@@ -132,6 +134,8 @@ inductive Entry : KV → Nat → Nat → Prop where
 
 derive_mutual enumerator (fun m => ∃ k v, Entry m k v)
 
+#guard Specimen.TotalFor.all (P := fun p : Nat × Nat => Entry ⟨[(1, 5), (2, 7)]⟩ p.1 p.2) == [(1, 5), (2, 7)]
+
 inductive SomeBig : KV → Prop where
   | mk (m : KV) (k v : Nat) : Entry m k v → k < v → SomeBig m
 
@@ -148,6 +152,7 @@ inductive Merge : List Nat → List Nat → List Nat → Prop where
 derive_mutual enumerator (fun a b => ∃ c, Merge a b c)
 
 #guard decide (∃ c, Merge [1] [2] c)
+#guard Specimen.TotalFor.all (P := (Merge [1] [2] ·)) == [[2, 1], [1, 2]]
 
 /-- A lexicographic order: the second input grows when the first shrinks. -/
 inductive Lex2 : List Nat → List Nat → Prop where
@@ -168,6 +173,18 @@ derive_mutual checker (fun α x l => @MemU α x l)
 
 #guard decide (MemU 3 [1, 2, 3])
 
+/-! A universe-polymorphic enumerator: its program at its relation's universe. -/
+inductive LookupU {α : Type u} : String → List (String × α) → α → Prop where
+  | here (k : String) (v : α) (rest : List (String × α)) : LookupU k ((k, v) :: rest) v
+  | there (k k' : String) (v v' : α) (rest : List (String × α)) :
+      k ≠ k' → LookupU k rest v → LookupU k ((k', v') :: rest) v
+
+derive_mutual enumerator (fun α k l => ∃ v, @LookupU α k l v)
+
+#guard Specimen.TotalFor.all (P := (LookupU "b" [("a", 1), ("b", 2)] ·)) == [2]
+-- at `Type 1`
+#guard (Specimen.TotalFor.all (P := (@LookupU (ULift.{1} Nat) "b" [("a", ⟨1⟩), ("b", ⟨2⟩)] ·))).map (·.down) == [2]
+
 /-! A value drawn from a finite type: all of them searched (`AllValues`, derived). -/
 inductive Color where
   | red | green | blue
@@ -187,6 +204,7 @@ inductive NotRed : Px → Prop where
 derive_mutual enumerator (∃ p, NotRed p)
 
 #guard decide (∃ p, NotRed p)
+#guard (Specimen.TotalFor.all (P := (NotRed ·))).length == 4
 
 /-! Fallback: a premise with a variable the conclusion does not determine. -/
 inductive IsSquare : Nat → Prop where
@@ -235,12 +253,12 @@ derive_mutual checker (fun t => Good t), checker (fun l => GoodAll l)
 
 end Suite.TotalBasic
 
-/-! Every law is axiom-clean, and there is one per total checker. -/
+/-! Every law is axiom-clean, and there is one per total worker. -/
 open Lean Elab Command in
 run_cmd do
   let env ← getEnv
   let laws := env.constants.toList.filterMap fun (n, _) =>
-    if n.getPrefix.getPrefix == `Suite.TotalBasic && (n.getString! == "dec_iff" || n.getString! == "any_iff")
+    if n.getPrefix.getPrefix == `Suite.TotalBasic && (n.getString! == "dec_iff" || n.getString! == "run_holds")
     then some n else none
   unless laws.length ≥ 18 do throwError "expected at least 18 laws, got {laws}"
   for n in laws do

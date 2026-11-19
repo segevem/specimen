@@ -1,7 +1,7 @@
 import Specimen.Schedules
 import Specimen.Debug
 import Specimen.SizeChange
-import Specimen.EnumAny
+import Specimen.TotalFor
 import Specimen.ModeProperty
 import Lean
 
