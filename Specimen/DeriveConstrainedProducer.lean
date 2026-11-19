@@ -1078,8 +1078,17 @@ private partial def trieTerm (cx : TreeCtx) (base : Bool) (argNames : List Name)
       unless ruleNames.contains r0.ctor do continue
       -- (its matches the path decides dropped: its guard the rest of them)
       let outs0 := match r0.sort with | .ProducerSchedule _ conc => conc | _ => []
-      let (st, os, _) := trieStrip (← getEnv) argNames leafPat r0.steps outs0
+      let (st, os, need) := trieStrip (← getEnv) argNames leafPat r0.steps outs0
       if (← IO.getEnv "SPECIMEN_TRIE_STATS").isSome then
+        -- (a leading check on what is bound: a check node's candidate)
+        let bound : List Name := argNames ++ need.map (trieVar argNames)
+        let lead? : Option String := match st with
+          | .Check (.NonRec (n, as)) pol :: _ =>
+            if (as.flatMap varsInConstructorExpr).all (fun v => bound.contains v || argNames.contains v)
+            then some s!"{n}{if pol then "" else "¬"}" else none
+          | _ => none
+        if let some l := lead? then IO.eprintln s!"=== LEADCHECK {cx.rules[i]!.ctor} {repr cx.deriveSort} {l} @leaf {PatternCoverage.ppCovPattern leafPat}"
+      if (← IO.getEnv "SPECIMEN_TRIE_STATS_STRIP").isSome then
         IO.eprintln s!"=== STRIP {r0.ctor}: {r0.steps.length} → {st.length} steps; leaf {PatternCoverage.ppCovPattern leafPat}; first {match r0.steps with | .Match _ x p :: _ => s!"{x} {repr p}" | _ => "-"}"
       let r := cx.leafRule i st os
       if base && r.isRec then
@@ -1211,6 +1220,14 @@ private def trieBodies (rules : Array PoolRule) (deriveSort : DeriveSort) (rel :
     let pat ← forallTelescopeReducing ci.type fun _ concl =>
       PatternCoverage.conclusionToCovPattern rel concl outputIndices indInfo.numParams
     patterns := patterns ++ [(r.ctor, pat)]
+  if (← IO.getEnv "SPECIMEN_TRIE_STATS").isSome then
+    let rec fa : PatternCoverage.CovPattern → List Name
+      | .funcApp n => [n]
+      | .ctr _ ps => ps.flatMap fa
+      | _ => []
+    for (c, pat) in patterns do
+      let fs := fa pat
+      unless fs.isEmpty do IO.eprintln s!"=== FUNCAPP {rel}{outputIndices} {c}: {fs}"
   let numArgs := indInfo.numParams + indInfo.numIndices
   let initPat := PatternCoverage.CovPattern.ctr rel ((List.range numArgs).map fun i =>
     if outputIndices.contains i then .output else .wild)

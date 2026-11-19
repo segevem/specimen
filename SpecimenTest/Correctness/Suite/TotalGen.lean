@@ -56,7 +56,38 @@ set_option specimen.parallelProofs true
 
 #specimen_audit ""
 
+/-! A premise choosing two values (`Entry m k v`, for `k` and `v`): drawn from its total producer of
+    their pair. -/
+structure KV where
+  kvs : List (Nat × Nat)
+
+inductive Entry : KV → Nat → Nat → Prop where
+  | here (k v : Nat) (rest : List (Nat × Nat)) : Entry ⟨(k, v) :: rest⟩ k v
+  | there (k v : Nat) (kv : Nat × Nat) (rest : List (Nat × Nat)) : Entry ⟨rest⟩ k v → Entry ⟨kv :: rest⟩ k v
+
+inductive SumOf : KV → Nat → Prop where
+  | mk (m : KV) (k v : Nat) : Entry m k v → SumOf m (k + v)
+
+set_option specimen.emitSound true in
+set_option specimen.emitComplete true in
+derive_mutual generator (fun m => ∃ n, SumOf m n)
+
 end Suite.TotalGen
+
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  let some (n, _) := env.constants.map₂.toList.find? fun (n, _) =>
+      (`Suite.TotalGen).isPrefixOf n && n.getString!.startsWith "specimen_gen_Suite_TotalGen_SumOf_1"
+    | throwError "no SumOf worker"
+  let uses (c : Name) : Bool := match env.find? c with
+    | some ci => (ci.value?.bind (·.find? (·.isConstOf ``Specimen.TotalFor.uniform))).isSome
+    | none => false
+  unless uses n || uses (n ++ `_f) do
+    throwError "SumOf's generator does not draw its pair from the total producer"
+  for t in [n ++ `sound, n ++ `complete] do
+    let axs ← Lean.collectAxioms t
+    unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do throwError "{t} depends on {axs}"
 
 
 /-! The generator draws `Var`'s variable from `lookup`'s total producer, uniformly, and its floor

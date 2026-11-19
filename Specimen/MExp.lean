@@ -566,6 +566,39 @@ def totalPremise (v : Name) (hyp : HypothesisExpr) : TermElabM Bool := do
   unless (hyp.2.filter (· == .Unknown v)).length == 1 do return false
   Specimen.hasTotalInstance { inductiveName := hyp.1, outputIndices := [i], deriveSort := .Enumerator }
 
+/-- Under `specimen.preferTotal`, for a premise `hyp` searched for several of its arguments `vs`, if it
+    has a total producer of their tuple (`TotalFor`, its components the arguments in order): the
+    variables in that order, the tuple's type, and the premise with each variable its component. -/
+def totalPremiseMulti (vs : List (Name × Option ConstructorExpr)) (hyp : HypothesisExpr) (p : Name) :
+    TermElabM (Option (List (Name × Option ConstructorExpr) × ConstructorExpr × HypothesisExpr)) := do
+  unless Lean.Option.get (← getOptions) specimen.preferTotal do return none
+  unless Lean.Option.get (← getOptions) specimen.emitTotal do return none
+  -- (each variable an argument itself, once; each typed)
+  let mut pos : List (Nat × Name × ConstructorExpr) := []
+  for (v, ty?) in vs do
+    let some i := hyp.2.idxOf? (.Unknown v) | return none
+    unless (hyp.2.filter (· == .Unknown v)).length == 1 do return none
+    let some ty := ty? | return none
+    pos := pos ++ [(i, v, ty)]
+  pos := pos.mergeSort fun a b => a.1 ≤ b.1
+  unless ← Specimen.hasTotalInstance
+      { inductiveName := hyp.1, outputIndices := pos.map (·.1), deriveSort := .Enumerator } do return none
+  let n := pos.length
+  -- (the `k`th of `n` components of the right-nested tuple `p`)
+  let proj (k : Nat) : ConstructorExpr := Id.run do
+    let mut e : ConstructorExpr := .Unknown p
+    for _ in [:k] do e := .FuncApp ``Prod.snd [.Hole, .Hole, e]
+    if n > 1 && k < n - 1 then e := .FuncApp ``Prod.fst [.Hole, .Hole, e]
+    return e
+  let args := hyp.2.map fun a => match a with
+    | .Unknown u => match pos.findIdx? (·.2.1 == u) with
+      | some k => proj k
+      | none => a
+    | _ => a
+  let tys := pos.map (·.2.2)
+  let tupleTy := tys.dropLast.foldr (fun t acc => .TyCtor ``Prod [t, acc]) tys.getLast!
+  return some (pos.map fun (_, v, t) => (v, some t), tupleTy, (hyp.1, args))
+
 private def nameAndConstructorExprToTypedVar (v : Name × Option ConstructorExpr) : Name × Option Expr :=
   Prod.map id (ToExpr.toExpr <$> ·) v
 
@@ -619,6 +652,13 @@ def scheduleStepToMExp (step : ScheduleStep) (defFuel : MExp) (k : MExp) (output
               [.MHole, .MFun [(v, ty.map ToExpr.toExpr)] (hypothesisExprToMExp hypExpr), .MHole, .MHole,
                .MHole, .MHole]
             return .MBind monadSort producer typedVars k
+        else if varsTys.length ≥ 2 then
+          let p := Name.mkSimple "p_total"
+          if let some (vs', tupleTy, hyp') ← totalPremiseMulti varsTys hypExpr p then
+            let producer : MExp := .MApp .allExplicit (.MConst ``Specimen.TotalFor.uniform)
+              [.MHole, .MFun [(p, some (ToExpr.toExpr tupleTy))] (hypothesisExprToMExp hyp'), .MHole, .MHole,
+               .MHole, .MHole]
+            return .MBind monadSort producer (vs'.map nameAndConstructorExprToTypedVar) k
       let producer ← constrainedProducer ps varsTys (hypothesisExprToMExp hypExpr) fuel
       if basaltWorkers && ps matches .Enumerator then
         let (args, argTys) := List.unzip varsTys
