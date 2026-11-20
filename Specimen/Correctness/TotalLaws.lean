@@ -57,4 +57,22 @@ theorem le_reach_uniform {post : α → Prop} :
     (∃ x, P x ∧ post x) ≤ reachObs.spec (@TotalFor.uniform α P _ SGen (@instMonadOfGen SGen _) _) post :=
   fun ⟨x, hx, hp⟩ => ⟨x, uniformGen_eq (P := P) ▸ produces_uniform_iff.mpr hx, hp⟩
 
+/-- The total program at `SGen`, through the generator monad's instances (`Gen`'s), as a derived
+    generator's premise draws from it (`specimen.preferTotal`): exactly the values satisfying `P`. -/
+theorem produces_run_iff {x : α} :
+    Produces (@TotalFor.run α P _ SGen (@instMonadOfGen SGen _) _ _ : SGen α) x ↔ P x := by
+  have := TotalFor.run_holds (P := P) (G := SGen) (· = x)
+  simp only [LawfulHolds.Holds, exists_eq_right] at this
+  exact this
+
+@[gen_rule]
+theorem le_succ_run {post : α → Prop} :
+    (∀ x, P x → post x) ≤ succObs.spec (@TotalFor.run α P _ SGen (@instMonadOfGen SGen _) _ _) post :=
+  fun h x hx => h x (produces_run_iff.mp hx)
+
+@[gen_rule]
+theorem le_reach_run {post : α → Prop} :
+    (∃ x, P x ∧ post x) ≤ reachObs.spec (@TotalFor.run α P _ SGen (@instMonadOfGen SGen _) _ _) post :=
+  fun ⟨x, hx, hp⟩ => ⟨x, produces_run_iff.mpr hx, hp⟩
+
 end Specimen.Correctness

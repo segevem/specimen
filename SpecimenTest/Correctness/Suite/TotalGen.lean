@@ -111,7 +111,7 @@ run_cmd do
       (`Suite.TotalGen).isPrefixOf n && n.getString!.startsWith "specimen_gen_Suite_TotalGen_SumOf_1"
     | throwError "no SumOf worker"
   let uses (c : Name) : Bool := match env.find? c with
-    | some ci => (ci.value?.bind (·.find? (·.isConstOf ``Specimen.TotalFor.uniform))).isSome
+    | some ci => (ci.value?.bind (·.find? (·.isConstOf ``Specimen.TotalFor.run))).isSome
     | none => false
   unless uses n || uses (n ++ `_f) do
     throwError "SumOf's generator does not draw its pair from the total producer"
@@ -120,7 +120,7 @@ run_cmd do
     unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do throwError "{t} depends on {axs}"
 
 
-/-! The generator draws `Var`'s variable from `lookup`'s total producer, uniformly, and its floor
+/-! The generator draws `Var`'s variable from `lookup`'s total producer, and its floor
     reads whether one has the type: a `Fun` type in an empty context costs an abstraction. -/
 open Lean Elab Command in
 run_cmd do
@@ -129,7 +129,7 @@ run_cmd do
       (`Suite.TotalGen).isPrefixOf n && n.getString!.startsWith "specimen_gen_Suite_TotalGen_typing_1"
     | throwError "no worker"
   let some ci := env.find? (n ++ `_f) | throwError "no worker body"
-  unless (ci.value?.bind (·.find? (·.isConstOf ``Specimen.TotalFor.uniform))).isSome do
+  unless (ci.value?.bind (·.find? (·.isConstOf ``Specimen.TotalFor.run))).isSome do
     throwError "the generator does not draw from the total producer"
   for t in [n ++ `floorSound, n ++ `sound, n ++ `complete] do
     let axs ← Lean.collectAxioms t

@@ -644,20 +644,21 @@ def scheduleStepToMExp (step : ScheduleStep) (defFuel : MExp) (k : MExp) (output
       -- should share the budget rather than getting the full allocation meant for
       -- independent dependencies.
       let fuel := if hypExpr.1 == targetInductive then sizeExpr else defFuel
-      -- (`specimen.preferTotal`) a generator's premise with a total producer: drawn from it, uniformly
+      -- (`specimen.preferTotal`) a generator's premise with a total producer: drawn from it, its
+      -- program run as the generator (no size, its own rules backtracking as a sub-generator's do)
       if Lean.Option.get (← getOptions) specimen.emitBasalt && ps matches .Generator then
         if let [(v, ty)] := varsTys then
           if ← totalPremise v hypExpr then
-            let producer : MExp := .MApp .allExplicit (.MConst ``Specimen.TotalFor.uniform)
+            let producer : MExp := .MApp .allExplicit (.MConst ``Specimen.TotalFor.run)
               [.MHole, .MFun [(v, ty.map ToExpr.toExpr)] (hypothesisExprToMExp hypExpr), .MHole, .MHole,
-               .MHole, .MHole]
+               .MHole, .MHole, .MHole]
             return .MBind monadSort producer typedVars k
         else if varsTys.length ≥ 2 then
           let p := Name.mkSimple "p_total"
           if let some (vs', tupleTy, hyp') ← totalPremiseMulti varsTys hypExpr p then
-            let producer : MExp := .MApp .allExplicit (.MConst ``Specimen.TotalFor.uniform)
+            let producer : MExp := .MApp .allExplicit (.MConst ``Specimen.TotalFor.run)
               [.MHole, .MFun [(p, some (ToExpr.toExpr tupleTy))] (hypothesisExprToMExp hyp'), .MHole, .MHole,
-               .MHole, .MHole]
+               .MHole, .MHole, .MHole]
             return .MBind monadSort producer (vs'.map nameAndConstructorExprToTypedVar) k
       let producer ← constrainedProducer ps varsTys (hypothesisExprToMExp hypExpr) fuel
       if basaltWorkers && ps matches .Enumerator then

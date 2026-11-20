@@ -21,14 +21,6 @@ instance (priority := low) instEnumForOfTotal : EnumFor α P := ⟨fun _ _ => To
 
 instance (priority := low) instBacktrackGenForOfTotal : BacktrackGenFor α P := ⟨fun _ _ => TotalFor.run (P := P)⟩
 
-/-- The total program at `SGen`, through the generator monad's instances (`Gen`'s), produces exactly
-    the values satisfying `P`. -/
-theorem produces_run_iff {x : α} :
-    Produces (@TotalFor.run α P _ SGen (@instMonadOfGen SGen _) _ _ : SGen α) x ↔ P x := by
-  have := TotalFor.run_holds (P := P) (G := SGen) (· = x)
-  simp only [LawfulHolds.Holds, exists_eq_right] at this
-  exact this
-
 instance : @EnumExhaustive α P instEnumForOfTotal where
   produces _ _ _ hx := produces_run_iff.mpr hx
 

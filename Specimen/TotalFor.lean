@@ -142,16 +142,12 @@ theorem mem_all (x : α) : x ∈ all (P := P) ↔ P x := by
   have := run_holds (P := P) (G := ListM) (· = x)
   simpa [all, Holds, LawfulHolds.Holds] using this
 
-/-- Whether some value satisfies `P`, by listing them: a floor's guard on a premise
-    (`specimen.preferTotal`). -/
-def nonempty : Bool := !(all (P := P)).isEmpty
+/-- Whether some value satisfies `P`, by a search that stops at the first: a floor's guard on a
+    premise (`specimen.preferTotal`). -/
+def nonempty : Bool := any (P := P) fun _ => true
 
-theorem nonempty_of {x : α} (hx : P x) : nonempty (P := P) = true := by
-  have := (mem_all (P := P) x).2 hx
-  unfold nonempty
-  cases h : all (P := P) with
-  | nil => rw [h] at this; cases this
-  | cons _ _ => rfl
+theorem nonempty_of {x : α} (hx : P x) : nonempty (P := P) = true :=
+  any_of x hx rfl
 
 /-- One of the values, each with the same weight: `P`'s values at a generator, none of them out of
     reach (a generator's premise under `specimen.preferTotal`). -/
