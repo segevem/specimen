@@ -138,12 +138,12 @@ def floorCmd (indSched : InductiveSchedule) (w : Name) (inputs : List Name)
         match st with
         | .Check (.NonRec (n, args)) _ =>
           if n != ``Eq && !known.checks.contains (n, args) &&
-              (← Specimen.hasTotalInstance { inductiveName := n, outputIndices := [], deriveSort := .Checker }) then
+              (← Specimen.hasTotalInstanceAt { inductiveName := n, outputIndices := [], deriveSort := .Checker } args) then
             known := { known with checks := known.checks ++ [(n, args)] }
         | .SuchThat [(v, _)] (.NonRec (n, args)) _ =>
           if let some i := args.idxOf? (.Unknown v) then
             if (args.filter (· == .Unknown v)).length == 1 && !known.searches.contains ((n, args), v) &&
-                (← Specimen.hasTotalInstance { inductiveName := n, outputIndices := [i], deriveSort := .Enumerator }) then
+                (← Specimen.hasTotalInstanceAt { inductiveName := n, outputIndices := [i], deriveSort := .Enumerator } args) then
               known := { known with searches := known.searches ++ [((n, args), v)] }
         | _ => pure ()
   let rel := (if refined then relevantInputs inputs rules known else List.range inputs.length).mergeSort

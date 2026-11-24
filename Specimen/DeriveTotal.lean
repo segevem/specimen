@@ -106,12 +106,11 @@ def unsupported (block : List (Name × Bool)) (finite : List Name := []) : Sched
   | .Check (.Rec f _) true | .Check (.MutRec f _) true =>
     if block.contains (f, false) then none else some s!"calls {f}, which has no total worker"
   | .Check _ false => some "a negated recursive check"
-  | .SuchThat _ (.Rec f _) .Enumerator | .SuchThat _ (.MutRec f _) .Enumerator =>
+  | .SuchThat _ (.Rec f _) _ | .SuchThat _ (.MutRec f _) _ =>
     if block.contains (f, true) then none else some s!"searches with {f}, which has no total worker"
-  | .SuchThat vs (.NonRec (_, args)) .Enumerator =>
+  | .SuchThat vs (.NonRec (_, args)) _ =>
     if vs.all fun (v, _) => args.any fun | .Unknown u => u == v | _ => false then none
     else some s!"chooses {vs.map (·.1)} inside an argument"
-  | .SuchThat vs _ _ => some s!"chooses {vs.map (·.1)}"
   | .Unconstrained v (.NonRec (n, [])) _ =>
     if finite.contains n then none else some s!"chooses {v}"
   | .Unconstrained v .. => some s!"chooses {v}"
@@ -1365,8 +1364,14 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
   let mut ms : Array Member := #[]
   let ns ← getCurrNamespace
   for (key, w, indSched) in comp do
-    let enum := key.deriveSort == .Enumerator
+    -- (a generator's mode as an enumerator's under `specimen.preferTotal`: the same program, its
+    -- `TotalFor`, which callers draw from)
+    let gen := key.deriveSort == .Generator && specimen.preferTotal.get (← getOptions)
+    let enum := key.deriveSort == .Enumerator || gen
     if !(enum || key.deriveSort == .Checker) || indSched.alreadyExists then continue
+    -- (a mode with a total producer already, an enumerator's of the same mode, say)
+    if gen then
+      if ← liftTermElabM (Specimen.hasTotalInstance { key with deriveSort := .Enumerator }) then continue
     -- (derived already, on demand for an earlier component)
     if env.contains (ns ++ lawName w enum) || env.contains (lawName w enum) then continue
     let what := if enum then "enumerator" else "checker"

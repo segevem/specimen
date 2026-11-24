@@ -1625,28 +1625,33 @@ private def classifyLocality (key : SpecKey) (src : Source) : CallLocality :=
 /-- Whether a step searches or checks a mode no finite search covers (`BudgetAwareScore.unbounded`):
     its finiteness (`Specimen.finiteness`), stored on its memo entry by the deriver. A mode not
     derived yet, or in progress, counts as finite, so the score is a bound. -/
-def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey) :
-    MetaM Bool := do
+def unboundedDep (depUnbounded : Score → Nat) (memo : Std.HashMap SpecKey MemoEntry) (depKey : SpecKey)
+    (args : List ConstructorExpr) : MetaM Bool := do
   let _ := depUnbounded
-  return !(← Specimen.finiteness.read memo depKey).finite
+  return !(← Specimen.siteFinite (Specimen.finiteness.read memo) depKey args)
 
 /-- A step's count for `BudgetAwareScore.unbounded`, under `specimen.emitTotal` in a checker or
     enumerator (`0` otherwise). `depUnbounded` reads the count off a dependency's score, whatever
     bundle made it. -/
 def unboundedSteps (depUnbounded : Score → Nat) (key : SpecKey) (memo : Std.HashMap SpecKey MemoEntry)
     (step : ScheduleStep) : MetaM Nat := do
-  unless (key.deriveSort == .Checker || key.deriveSort == .Enumerator) &&
+  -- (a generator's too under `specimen.preferTotal`: a finite one gets a total version, which its
+  -- callers draw from)
+  unless (key.deriveSort == .Checker || key.deriveSort == .Enumerator ||
+        (key.deriveSort == .Generator && Lean.Option.get (← getOptions) specimen.preferTotal)) &&
       Lean.Option.get (← getOptions) specimen.emitTotal do return 0
   match step with
   | .Unconstrained .. => pure 1
-  | .SuchThat outputs (.NonRec (indName, args)) _ =>
+  | .SuchThat outputs (.NonRec (indName, args)) ps =>
     let outputIdxs := outputs.filterMap fun (n, _) =>
       args.findIdx? fun a => match a with | .Unknown v => v == n | _ => false
-    let depKey : SpecKey := { inductiveName := indName, outputIndices := outputIdxs, deriveSort := .Enumerator }
-    pure (if (← unboundedDep depUnbounded memo depKey) then 1 else 0)
-  | .Check (.NonRec (indName, _)) _ =>
+    -- (keyed by the step's own sort, as the memo and `ModeProperty.stepDeps` key it)
+    let depKey : SpecKey := { inductiveName := indName, outputIndices := outputIdxs,
+                              deriveSort := match ps with | .Generator => .Generator | .Enumerator => .Enumerator }
+    pure (if (← unboundedDep depUnbounded memo depKey args) then 1 else 0)
+  | .Check (.NonRec (indName, args)) _ =>
     let depKey : SpecKey := { inductiveName := indName, outputIndices := [], deriveSort := .Checker }
-    pure (if (← unboundedDep depUnbounded memo depKey) then 1 else 0)
+    pure (if (← unboundedDep depUnbounded memo depKey args) then 1 else 0)
   | _ => pure 0
 
 def budgetAwareStepScorer : StepScorer BudgetAwareScore := fun key memo inputVars step => do

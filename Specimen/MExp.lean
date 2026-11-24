@@ -564,7 +564,7 @@ def totalPremise (v : Name) (hyp : HypothesisExpr) : TermElabM Bool := do
   let some i := hyp.2.idxOf? (.Unknown v) | return false
   -- (only where `v` is the argument itself, and nowhere else)
   unless (hyp.2.filter (· == .Unknown v)).length == 1 do return false
-  Specimen.hasTotalInstance { inductiveName := hyp.1, outputIndices := [i], deriveSort := .Enumerator }
+  Specimen.hasTotalInstanceAt { inductiveName := hyp.1, outputIndices := [i], deriveSort := .Enumerator } hyp.2
 
 /-- Under `specimen.preferTotal`, for a premise `hyp` searched for several of its arguments `vs`, if it
     has a total producer of their tuple (`TotalFor`, its components the arguments in order): the
@@ -581,8 +581,8 @@ def totalPremiseMulti (vs : List (Name × Option ConstructorExpr)) (hyp : Hypoth
     let some ty := ty? | return none
     pos := pos ++ [(i, v, ty)]
   pos := pos.mergeSort fun a b => a.1 ≤ b.1
-  unless ← Specimen.hasTotalInstance
-      { inductiveName := hyp.1, outputIndices := pos.map (·.1), deriveSort := .Enumerator } do return none
+  unless ← Specimen.hasTotalInstanceAt
+      { inductiveName := hyp.1, outputIndices := pos.map (·.1), deriveSort := .Enumerator } hyp.2 do return none
   let n := pos.length
   -- (the `k`th of `n` components of the right-nested tuple `p`)
   let proj (k : Nat) : ConstructorExpr := Id.run do

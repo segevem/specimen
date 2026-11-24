@@ -130,9 +130,25 @@ end ModeProperty
 
 /-! ## Finiteness -/
 
+/-- A premise's argument as an expression, if it has no variable: a type argument at a use site. -/
+partial def groundExpr? : ConstructorExpr → MetaM (Option Expr)
+  | .Ctor n as | .TyCtor n as | .FuncApp n as => do
+    let mut es : Array Expr := #[]
+    for a in as do
+      let some e ← groundExpr? a | return none
+      es := es.push e
+    return some (mkAppN (← mkConstWithFreshMVarLevels n) es)
+  | .Lit l => return some (.lit l)
+  | .CSort l => return some (.sort l)
+  | _ => return none
+
 /-- Whether `key` has a total instance: `Decidable` for a checker, `TotalFor` for an enumerator (of
-    the tuple of its outputs, for several), at any arguments, which are left opaque. -/
-def hasTotalInstance (key : SpecKey) : MetaM Bool := do
+    the tuple of its outputs, for several). At a use site, `args` are the premise's arguments: its
+    type arguments, where they have no variable, are fixed, so that an instance a polymorphic
+    relation's needs of them (`DecidableEq α`, say) is found; every other argument is left opaque. -/
+def hasTotalInstanceAt (key : SpecKey) (siteArgs : List ConstructorExpr) : MetaM Bool := do
+  -- (debugging: `SPECIMEN_KEYLEVEL_TOTALS`, the lookup at any types, as before site lookups)
+  let siteArgs := if (← IO.getEnv "SPECIMEN_KEYLEVEL_TOTALS").isSome then [] else siteArgs
   let synthOpaque (ty : Expr) : MetaM Bool := do
     let ty ← instantiateMVars ty
     withNewMCtxDepth do return (← synthInstance? ty).isSome
@@ -148,8 +164,13 @@ def hasTotalInstance (key : SpecKey) : MetaM Bool := do
       let mut t : Expr := .const key.inductiveName lvls
       let arity := (← getComponentsOfArrowType info.type).size - 1
       let mut args : Array Expr := #[]
-      for _ in List.range arity do
+      for i in List.range arity do
         let mv ← mkFreshExprMVar (some (← inferType t).bindingDomain!)
+        -- (a type argument of the site's, if it is ground and fits)
+        if siteArgs.length == arity then
+          if (← whnfD (← inferType mv)).isSort then
+            if let some e ← groundExpr? siteArgs[i]! then
+              discard <| isDefEq mv e
         args := args.push mv
         t := .app t mv
       match key.deriveSort, key.outputIndices with
@@ -169,6 +190,14 @@ def hasTotalInstance (key : SpecKey) : MetaM Bool := do
         synthOpaque (← enumAny ty p)
       | _, _ => return false
   catch _ => return false
+
+/-- Whether `key` has a total instance at any arguments, which are left opaque. -/
+def hasTotalInstance (key : SpecKey) : MetaM Bool := hasTotalInstanceAt key []
+
+/-- Whether relation `n` has a parameter that is a type. -/
+def hasTypeParams (n : Name) : MetaM Bool := do
+  let info ← getConstInfo n
+  forallTelescopeReducing info.type fun xs _ => xs.anyM fun x => return (← inferType x).isSort
 
 /-- A mode's inputs that are type parameters (not parts of a value), for the size-change analysis. -/
 def typeArgNames (sched : InductiveSchedule) : MetaM (List Name) := do
@@ -210,6 +239,16 @@ structure SearchFinite where
 
 deriving instance TypeName for SearchFinite
 
+/-- Whether a step searches `key`, at its arguments `args`, finitely: the mode finite, or a total
+    instance at the step's types. A polymorphic relation's total can need classes of its type
+    arguments (`DecidableEq α`), which the mode's own lookup, at any types, cannot find. -/
+def siteFinite (dep : SpecKey → MetaM SearchFinite) (key : SpecKey) (args : List ConstructorExpr) :
+    MetaM Bool := do
+  if (← dep key).finite then return true
+  if (← IO.getEnv "SPECIMEN_KEYLEVEL_TOTALS").isSome then return false
+  unless key.deriveSort == .Enumerator && (← hasTypeParams key.inductiveName) do return false
+  hasTotalInstanceAt key args
+
 /-- **Finiteness**: whether a checker's or enumerator's chosen schedules search only finitely —
     every constructor draws nothing unconstrained, uses only finite modes, and the mode's recursion
     on itself terminates by size change. A greatest fixpoint: a cycle is finite unless something
@@ -226,8 +265,8 @@ def finiteness : ModeProperty SearchFinite where
     -- a value drawn from a finite type: all of them searched
     | .Unconstrained _ (.NonRec (n, [])) _ => return ⟨← isFiniteType n⟩
     | .Unconstrained .. => pure ⟨false⟩
-    | .SuchThat _ (.NonRec _) _ | .Check (.NonRec _) _ =>
-      return ⟨← (ModeProperty.stepDeps st).allM fun k => return (← dep k).finite⟩
+    | .SuchThat _ (.NonRec (_, args)) _ | .Check (.NonRec (_, args)) _ =>
+      return ⟨← (ModeProperty.stepDeps st).allM fun k => siteFinite dep k args⟩
     | _ => pure ⟨true⟩
   sched vs := ⟨vs.all (·.finite)⟩
   ctors vs := ⟨vs.all (·.finite)⟩

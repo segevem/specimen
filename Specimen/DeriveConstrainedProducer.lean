@@ -2789,8 +2789,9 @@ def specimenWorkerName (indName : Name) (outIdxs : List Nat) (ds : DeriveSort)
 
 /-- The relations the total workers of `comp` check and search with, as checker and enumerator
     modes; and its generators' premises, which a total producer may serve (`specimen.preferTotal`). -/
-def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) : TermElabM (List SpecKey) := do
-  let mut out : List SpecKey := []
+def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) :
+    TermElabM (List (SpecKey × List ConstructorExpr)) := do
+  let mut out : List (SpecKey × List ConstructorExpr) := []
   for (key, _, s) in comp do
     unless key.deriveSort == .Checker || key.deriveSort == .Enumerator ||
         (key.deriveSort == .Generator && specimen.preferTotal.get (← getOptions)) do continue
@@ -2798,7 +2799,7 @@ def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) : TermEla
       for (step, j) in steps.zipIdx do
         -- a search whose value a later call takes (one of the component's, possibly), and that a
         -- size summary bounds, decides its premise again (`TotalFor.anyD`): the relation's checker too
-        if let .SuchThat [(v, _)] (.NonRec (r, _)) .Enumerator := step then
+        if let .SuchThat [(v, _)] (.NonRec (r, rArgs)) .Enumerator := step then
           let later := steps.drop (j + 1) |>.any fun
             | .Check (.Rec _ as) _ | .Check (.MutRec _ as) _
             | .SuchThat _ (.Rec _ as) _ | .SuchThat _ (.MutRec _ as) _
@@ -2807,30 +2808,41 @@ def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) : TermEla
             | _ => false
           if later && r != ``Eq && (← isInductive r) && !(← Specimen.SizeSummary.summaries r).isEmpty then
             let k : SpecKey := { inductiveName := r, outputIndices := [], deriveSort := .Checker }
-            if !out.contains k then out := out ++ [k]
-        let k? : Option SpecKey := match step with
-          | .Check (.NonRec (r, _)) _ => some { inductiveName := r, outputIndices := [], deriveSort := .Checker }
+            if !out.any (·.1 == k) then out := out ++ [(k, rArgs)]
+        let k? : Option (SpecKey × List ConstructorExpr) := match step with
+          | .Check (.NonRec (r, args)) _ => some ({ inductiveName := r, outputIndices := [], deriveSort := .Checker }, args)
           | .SuchThat vs (.NonRec (r, args)) _ =>
             (vs.mapM fun (vt : Name × Option ConstructorExpr) => args.idxOf? (ConstructorExpr.Unknown vt.1)).map fun (is : List Nat) =>
-              { inductiveName := r, outputIndices := is.mergeSort, deriveSort := .Enumerator }
+              ({ inductiveName := r, outputIndices := is.mergeSort, deriveSort := .Enumerator }, args)
           | _ => none
-        if let some k := k? then
+        if let some (k, args) := k? then
           -- (equalities are decided by `DecidableEq`; the component's own modes are its calls)
-          if k.inductiveName != ``Eq && (← isInductive k.inductiveName) && !out.contains k &&
+          if k.inductiveName != ``Eq && (← isInductive k.inductiveName) && !out.any (·.1 == k) &&
               !comp.any (fun (k', _, _) => k'.inductiveName == k.inductiveName &&
                 k'.outputIndices == k.outputIndices && k'.deriveSort == k.deriveSort) then
-            out := out ++ [k]
+            out := out ++ [(k, args)]
   return out
 
 /-- Total workers for what `comp`'s total workers need and has no total instance (a relation with a
     hand-written `DecOpt`, say): its schedules derived afresh, its components given total workers
-    first, in dependency order. `seen` is what has been tried. -/
+    first, in dependency order. `seen` is what has been tried. A mode the scheduling-time fixpoint
+    found infinite in `main` is not tried: its total worker would be its scorer's pick, which that
+    found infinite (a generator's premise: its generator mode, under `specimen.preferTotal`). -/
 partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule))
-    (seen : IO.Ref (Std.HashSet SpecKey)) : CommandElabM Unit := do
-  for key in ← liftTermElabM (totalDepKeys comp) do
+    (seen : IO.Ref (Std.HashSet SpecKey)) (main : Std.HashMap SpecKey MemoEntry := {}) :
+    CommandElabM Unit := do
+  let infiniteIn (k : SpecKey) : Bool := match main[k]? with
+    | some (MemoEntry.done s) => !s.alreadyExists && !((Specimen.finiteness.stored s).getD ⟨true⟩).finite
+    | _ => false
+  for (key, args) in ← liftTermElabM (totalDepKeys comp) do
     if (← seen.get).contains key then continue
     seen.modify (·.insert key)
-    if ← liftTermElabM (Specimen.hasTotalInstance key) then continue
+    if infiniteIn key || (key.deriveSort == .Enumerator && infiniteIn { key with deriveSort := .Generator }) then
+      if Lean.Option.get (← getOptions) specimen.reportTotal then
+        logInfo m!"{key.inductiveName}{key.outputIndices}: no total worker (found infinite in scheduling)"
+      continue
+    -- (at a use site's types: a polymorphic relation's total can need its type arguments' classes)
+    if ← liftTermElabM (Specimen.hasTotalInstanceAt key args) then continue
     -- a hand-written check complete and refutation-complete at every size: decided by it
     if key.deriveSort == .Checker && key.outputIndices.isEmpty then
       if let some cmd ← liftTermElabM (Specimen.DeriveTotal.decOptDecidableCmd key.inductiveName) then
@@ -2841,10 +2853,13 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
     -- (an error logged, not thrown, is one too: the state restored)
     let saved ← get
     let errs (st : Command.State) := (st.messages.toList.filter (·.severity == .error)).length
+    let tD0 ← IO.monoMsNow
     let ok ← try
         let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
         pure (errs (← get) == errs saved)
       catch _ => pure false
+    if Lean.Option.get (← getOptions) specimen.reportPhaseTimers then
+      timerLog s!"  etd derive {key.inductiveName.getString!}{key.outputIndices} {repr key.deriveSort}: {(← IO.monoMsNow) - tD0} ms, {(← memo.get).size} modes, ok {ok}"
     unless ok do
       set saved
       if Lean.Option.get (← getOptions) specimen.reportTotal then
@@ -2858,6 +2873,7 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
         | some (MemoEntry.done s) => !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
         | _ => false
     let saved ← get
+    let tS0 ← IO.monoMsNow
     let ok ← try
       for c in computeSpecSCC used memoV do
         let seenNow ← seen.get
@@ -2869,11 +2885,13 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
           | _ => none
         if members.isEmpty then continue
         for (k, _, _) in members do seen.modify (·.insert k)
-        ensureTotalDeps members seen
+        ensureTotalDeps members seen main
         let siblings := members.toList.map fun (k, gn, _) => (k.inductiveName, k.outputIndices, gn, k.deriveSort)
         Specimen.DeriveTotal.deriveTotals members siblings
       pure (errs (← get) == errs saved)
     catch _ => pure false
+    if Lean.Option.get (← getOptions) specimen.reportPhaseTimers then
+      timerLog s!"  etd totals {key.inductiveName.getString!}{key.outputIndices} {repr key.deriveSort}: {(← IO.monoMsNow) - tS0} ms (incl. nested), {used.length} used, ok {ok}"
     unless ok do
       set saved
       if Lean.Option.get (← getOptions) specimen.reportTotal then
@@ -2968,7 +2986,10 @@ def compileSpecComponents (components : List (List SpecKey))
       let comp := compMeta.filterMap fun (key, gn) => match finalMemo[key]? with
         | some (.done s) => some (key, gn, s)
         | _ => none
-      ensureTotalDeps comp totalSeen
+      let tE0 ← IO.monoMsNow
+      ensureTotalDeps comp totalSeen finalMemo
+      if reportTimers then
+        timerLog s!"  etd top {comp.toList.map fun (k, _, _) => s!"{k.inductiveName.getString!}{k.outputIndices}"}: {(← IO.monoMsNow) - tE0} ms"
     -- The component's floor functions first (`specimen.deriveFloors`): its workers' splits call them.
     if Lean.Option.get (← getOptions) specimen.deriveFloors && Lean.Option.get (← getOptions) specimen.sizeSplit
         && Lean.Option.get (← getOptions) specimen.emitBasalt then
@@ -3011,7 +3032,10 @@ def compileSpecComponents (components : List (List SpecKey))
       let comp := compMeta.filterMap fun (key, gn) => match finalMemo[key]? with
         | some (.done s) => some (key, gn, s)
         | _ => none
+      let tT0 ← IO.monoMsNow
       Specimen.DeriveTotal.deriveTotals comp compSiblings
+      if reportTimers then
+        timerLog s!"  totals {comp.toList.map fun (k, _, _) => s!"{k.inductiveName.getString!}{k.outputIndices}"}: {(← IO.monoMsNow) - tT0} ms" 
     -- Each spec's code in a task of its own (`specimen.parallelCodegen`), started now that the
     -- component's floors, which the code calls, are in the environment the task copies.
     if parallel then
@@ -3449,9 +3473,13 @@ def elabDeriveMutual : CommandElab := fun stx => do
         -- so, and then the modes that use it are checked again. Every mode starts finite. (Not `solve`'s fixpoint through the
         -- chosen schedules: a cycle one of whose members chose an infinite schedule would be found
         -- infinite throughout, and the member's search, re-run, would read its alternatives so.)
+        let tFix0 ← IO.monoMsNow
         if Lean.Option.get (← getOptions) specimen.emitTotal then
+          -- (a generator's mode too under `specimen.preferTotal`, `Scoring.unboundedSteps`)
+          let gens := Lean.Option.get (← getOptions) specimen.preferTotal
           let isTotalKey (k : SpecKey) (e : MemoEntry) : Bool := match e with
-            | MemoEntry.done s => !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
+            | MemoEntry.done s => !s.alreadyExists &&
+                (k.deriveSort == .Checker || k.deriveSort == .Enumerator || (gens && k.deriveSort == .Generator))
             | _ => false
           let finiteIn (m : Std.HashMap SpecKey MemoEntry) (k : SpecKey) : Bool := match m[k]? with
             | some (MemoEntry.done s) => ((Specimen.finiteness.stored s).getD ⟨true⟩).finite
@@ -3461,13 +3489,18 @@ def elabDeriveMutual : CommandElab := fun stx => do
           -- search chose, so a mode it found infinite may have had a finite alternative)
           for k in pending do Specimen.finiteness.store memo k ⟨true⟩
           let mut rederived : Nat := 0
+          -- the modes already infinite whose schedules read as finite a mode found infinite since:
+          -- re-derived once the finite modes settle (an infinite mode's choice changes no value)
+          let mut stale : Array SpecKey := #[]
           for round in [:64] do
             let mut found : List SpecKey := []
+            let keysBefore : Std.HashSet SpecKey := .ofList ((← memo.get).toList.map (·.1))
             for k in pending do
               let m ← memo.get
-              unless finiteIn m k do continue
-              let v ← liftTermElabM <| Specimen.finiteness.ofEntry (Specimen.finiteness.read m) k m[k]?
-              if v.finite then continue
+              let wasFinite := finiteIn m k
+              if wasFinite then
+                let v ← liftTermElabM <| Specimen.finiteness.ofEntry (Specimen.finiteness.read m) k m[k]?
+                if v.finite then continue
               memo.modify (·.erase k)
               let _ ← liftTermElabM <| deriveBestInductiveSchedule k memo
               rederived := rederived + 1
@@ -3475,7 +3508,7 @@ def elabDeriveMutual : CommandElab := fun stx => do
               -- (its value read again: the search stored it reading its own entry as not known)
               let v ← liftTermElabM <| Specimen.finiteness.ofEntry (Specimen.finiteness.read m) k m[k]?
               Specimen.finiteness.store memo k v
-              if !v.finite then
+              if wasFinite && !v.finite then
                 found := k :: found
                 if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
                   if let some (MemoEntry.done s) := m[k]? then
@@ -3492,16 +3525,29 @@ def elabDeriveMutual : CommandElab := fun stx => do
                       whys := [toString (s!"size change: {repr (calls.map (·.m))}".take 600)]
                     IO.eprintln s!"=== MARK r{round} #{rederived} {k.inductiveName.getString!}{k.outputIndices} {repr k.deriveSort}: {whys.take 4}"
             let m ← memo.get
-            pending := m.toList.filterMap fun (k, e) =>
-              if isTotalKey k e && finiteIn m k && match e with
+            -- (the modes that use one found infinite, and the modes a re-derivation brought in:
+            -- the finite ones checked now, the infinite ones left stale)
+            let users := m.toList.filterMap fun (k, e) =>
+              if isTotalKey k e && (!keysBefore.contains k || match e with
                 | MemoEntry.done s => (s.baseSchedules ++ s.recSchedules).any fun (_, (steps, _)) =>
                     steps.any fun st => (Specimen.ModeProperty.stepDeps st).any found.contains
-                | _ => false
+                | _ => false)
               then some k else none
+            pending := users.filter (finiteIn m)
+            for k in users do
+              unless finiteIn m k || stale.contains k do stale := stale.push k
+            if pending.isEmpty && !stale.isEmpty then
+              -- (only those the roots reach under the current schedules: no other's schedule is read,
+              -- and the rest stay stale, for when a refreshed schedule reaches them)
+              let mut reach : Std.HashSet SpecKey := {}
+              for (indName, outIdxs, _, ds) in specMeta do
+                reach := collectUsedDeps { inductiveName := indName, outputIndices := outIdxs, deriveSort := ds } m reach
+              pending := (stale.filter reach.contains).toList
+              stale := stale.filter (!reach.contains ·)
             if Lean.Option.get (← getOptions) specimen.reportTotal then
               logInfo m!"specimen.emitTotal: finiteness round {round + 1}: {found.length} found infinite, \
                 {pending.length} to check, {rederived} re-derived so far"
-            if found.isEmpty || pending.isEmpty then break
+            if pending.isEmpty then break
           -- (debugging: each mode found infinite, with a constructor and step that make it so)
           if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
             let m ← memo.get
@@ -3520,12 +3566,24 @@ def elabDeriveMutual : CommandElab := fun stx => do
               IO.eprintln s!"=== INFINITE {k.inductiveName}{k.outputIndices} {repr k.deriveSort}: {whys.head!.take 250}"
               for w in whys do IO.eprintln s!"===   CTOR {k.inductiveName}{k.outputIndices} {w}"
         let tSearch ← IO.monoMsNow
+        if Lean.Option.get (← getOptions) specimen.reportPhaseTimers then
+          logInfo m!"⏱ finiteness fixpoint (ms): {tSearch - tFix0}, search before it {tFix0 - tStart}"
         -- DFS from roots to find actually-used deps
         let finalMemo ← memo.get
         let mut usedKeys : Std.HashSet SpecKey := {}
         for (indName, outIdxs, _, ds) in specMeta do
           let key : SpecKey := { inductiveName := indName, outputIndices := outIdxs, deriveSort := ds }
           usedKeys := collectUsedDeps key finalMemo usedKeys
+        -- (debugging: `SPECIMEN_PROBE=<names>`, each main-memo entry of those relations)
+        if let some names ← IO.getEnv "SPECIMEN_PROBE" then
+          let names := names.splitOn ","
+          for (k, e) in finalMemo.toList do
+            unless names.contains k.inductiveName.getString! do continue
+            let st := match e with
+              | .done s => s!"done{if s.alreadyExists then " (exists)" else ""} finite={((Specimen.finiteness.stored s).map (fun (v : Specimen.SearchFinite) => v.finite))}"
+              | .failed m => s!"failed {m.take 60}"
+              | .inProgress => "in progress"
+            IO.eprintln s!"=== PROBE {k.inductiveName.getString!}{k.outputIndices} {repr k.deriveSort}: {st} used={usedKeys.contains k}"
         if Lean.Option.get (← getOptions) specimen.reportRejections then
           let mut lines : Array String := #[]
           let mut rules : Nat := 0
