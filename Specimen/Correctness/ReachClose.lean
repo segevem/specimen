@@ -337,6 +337,36 @@ def fastBound (g : MVarId) : MetaM Bool := g.withContext do
     return true
   return false
 
+/-- The needs of a split's parts a fact about it mentions: `ts` in `fillParts fs ts s`, or in the sum
+    `(List.zipWith max fs ts).sum` its parts are bounded by. -/
+def partNeeds? (ty : Expr) : Option (List Expr) :=
+  match ty.find? (·.isAppOf `Specimen.Correctness.fillParts) with
+  | some fp => (fp.getArg! 1).listLit?.map (·.2)
+  | none =>
+    match ty.find? fun e => e.isAppOfArity ``List.zipWith 6 && (e.getArg! 3).isAppOf ``Max.max with
+    | some z => (z.getArg! 5).listLit?.map (·.2)
+    | none => none
+
+/-- A pair still to choose, seen in `g`'s goal only through its projections (`Lub x.1 x.2 t`, a search
+    over its outputs' tuple), made a pair of two values still to choose: unification fixes those, and
+    not `?x.1 =?= t`. Every value of a pair is one, so nothing is lost. -/
+def splitProjMVars (g : MVarId) : MetaM Unit := g.withContext do
+  let ty ← instantiateMVars (← g.getType)
+  let r ← IO.mkRef (#[] : Array MVarId)
+  Meta.forEachExpr ty fun e => do
+    if e.isAppOfArity ``Prod.fst 3 || e.isAppOfArity ``Prod.snd 3 then
+      if let .mvar m := e.appArg! then
+        unless (← r.get).contains m do r.modify (·.push m)
+  for m in ← r.get do
+    if ← m.isAssigned then continue
+    unless (← m.getKind).isNatural do continue
+    let mTy ← whnfR (← instantiateMVars (← m.getType))
+    unless mTy.isAppOfArity ``Prod 2 do continue
+    m.withContext do
+      let a ← mkFreshExprMVar (mTy.getArg! 0)
+      let b ← mkFreshExprMVar (mTy.getArg! 1)
+      m.assign (← mkAppM ``Prod.mk #[a, b])
+
 /-- `e` with every `id x` replaced by `x`: definitionally equal, and what a rule's `id`-wrapped argument
     (`HT env (id b) t`) looks like once the worker's code has dropped the `id`. -/
 partial def stripId (e : Expr) : Expr :=
@@ -380,6 +410,7 @@ partial def reachSolveCore (ctr : IO.Ref Nat) (headCache : IO.Ref (Std.HashMap E
   if depth > 400 then return none
   let tp ← IO.monoNanosNow
   let gs ← gs.filterM fun g => return !(← g.isAssigned)
+  for g in gs do splitProjMVars g
   match gs with
   | [] => return some deferred
   | _ =>
@@ -897,16 +928,10 @@ partial def reachSolveCore (ctr : IO.Ref Nat) (headCache : IO.Ref (Std.HashMap E
       -- Or it waits for the other choices to fix it.
       if !waiting.contains g && rest.any (!waiting.contains ·) then
         return ← reachSolve ctr headCache facts (rest ++ [g]) deferred (depth + 1) (g :: waiting)
-      -- Last, a part of a split no call has a need for (its premise drawn with no size, from a total
-      -- producer, say): its need nothing beyond its floor.
-      if let some fp := gTy.find? (·.isAppOf `Specimen.Correctness.fillParts) then
-        if let some (_, ts) := (fp.getArg! 1).listLit? then
-          let open_ ← ts.filterM fun t => return (← instantiateMVars t).isMVar
-          unless open_.isEmpty do
-            return ← attempt (do
-              for t in open_ do
-                unless ← isDefEq t (mkNatLit 0) do throwError "no"
-              pure [g])
+      -- Last, a fact about a split whose parts a call may still need (`(zipWith max fs ts).sum ≤ s`):
+      -- left to the bounds, which give a part no call came to need its floor alone.
+      if (partNeeds? gTy).isSome && isNatArith gTy then
+        return ← attempt (pure []) (g :: deferred)
       return none
     attempt (do
       -- the cheap closers first; the bound's arithmetic only for a comparison of numbers, on the
@@ -1068,7 +1093,12 @@ def closeDeferred (ds : List MVarId) : TacticM (List MVarId) := do
         unless isNatArith (← instantiateMVars d.type) do drop := drop.push d.fvarId
       g.tryClearMany drop
     if ← fastBound g then continue
-    let r ← Lean.Elab.Tactic.run g (evalTactic (← `(tactic| reach_bound)))
+    let gTy ← instantiateMVars (← g.getType)
+    let r ← try Lean.Elab.Tactic.run g (evalTactic (← `(tactic| reach_bound)))
+      catch ex =>
+        if (← IO.getEnv "SPECIMEN_REACH_FAILCTX").isSome then
+          IO.eprintln s!"=== BOUND FAIL {← ppExpr gTy}\n  others: {← ds.mapM fun d => do ppExpr (← instantiateMVars (← d.getType))}"
+        throw ex
     unless r.isEmpty do throwError "reach_close: a bound does not close{indentExpr (← g.getType)}"
   if reachStatsOn then
     timerLog s!"  CLOSEDEFERRED groups {groups.size} group {ta - tg} ms, {nb} bounds {(← IO.monoMsNow) - ta} ms"
@@ -1471,6 +1501,28 @@ elab_rules : tactic
   | `(tactic| reach_close_bounds) => do
     let t0 ← IO.monoMsNow
     let gs ← getUnsolvedGoals
+    -- A part a deferred call's bound is on (`n ≤ sizeAt (fillParts fs ts s) i`): its need that bound,
+    -- as in the search; then a split's part no call came to need (its premise drawn with no size,
+    -- from a total producer, say): its need nothing beyond its floor.
+    for g in gs do
+      if ← g.isAssigned then continue
+      let ty ← instantiateMVars (← g.getType)
+      unless ty.isAppOfArity ``LE.le 4 do continue
+      let rhs := ty.getArg! 3
+      unless rhs.isAppOf ``Specimen.SizeSplit.sizeAt do continue
+      let some fp := rhs.find? (·.isAppOf ``fillParts) | continue
+      let some (_, ts) := (fp.getArg! 1).listLit? | continue
+      let some i := rhs.getAppArgs.back!.nat? | continue
+      let some t := ts[i]? | continue
+      let lhs := ty.getArg! 2
+      if (← instantiateMVars t).isMVar && !lhs.hasExprMVar then discard <| isDefEq t lhs
+    for g in gs do
+      if ← g.isAssigned then continue
+      let ty ← instantiateMVars (← g.getType)
+      unless isNatArith ty do continue
+      let some ts := partNeeds? ty | continue
+      for t in ts do
+        if (← instantiateMVars t).isMVar then discard <| isDefEq t (mkNatLit 0)
     let ds ← gs.filterM fun g => deferredBound? g
     let t1 ← IO.monoMsNow
     let _ ← closeDeferred ds
@@ -1481,10 +1533,17 @@ elab_rules : tactic
       let ty ← instantiateMVars (← g.getType)
       unless (ty.find? (·.isAppOf ``fillParts)).isSome && !ty.hasExprMVar do continue
       let saved ← saveState
+      let msgs := (← getThe Core.State).messages
+      -- (without error recovery: a failure leaves the goal, not a logged error and an admitted one)
       try
-        let rest ← Lean.Elab.Tactic.run g (evalTactic (← `(tactic| reach_bound)))
-        unless rest.isEmpty do saved.restore
-      catch _ => saved.restore
+        let rest ← Term.withoutErrToSorry <| Lean.Elab.Tactic.run g
+          (Lean.Elab.Tactic.withoutRecover (evalTactic (← `(tactic| reach_bound))))
+        unless rest.isEmpty do
+          saved.restore; modifyThe Core.State ({ · with messages := msgs })
+      catch _ =>
+        if (← IO.getEnv "SPECIMEN_REACH_FAILCTX").isSome then
+          IO.eprintln s!"=== PART BOUND FAIL {← ppExpr ty}"
+        saved.restore; modifyThe Core.State ({ · with messages := msgs })
     let t2 ← IO.monoMsNow
     setGoals (← gs.filterM fun g => return !(← g.isAssigned))
     if reachStatsOn then
