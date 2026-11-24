@@ -202,7 +202,7 @@ register_option specimen.deferComplete : Bool := {
 }
 
 register_option specimen.completeDropUnreachable : Bool := {
-  defValue := false
+  defValue := true
   descr := "the completeness parts' walks drop the branches that cannot return the case's value \
     (`basalt.walk.dropUnreachable`)"
 }
@@ -227,7 +227,7 @@ register_option specimen.searchSeparately : Bool := {
 }
 
 register_option specimen.completeAllSorts : Bool := {
-  defValue := false
+  defValue := true
   descr := "with specimen.emitComplete, prove the derived enumerators and checkers complete too, not \
     only the generators: each enumerator's `complete` and its searches' `searchHits`/`searchTotal`, each \
     checker's `complete`, and their instances' `EnumForComplete`, `EnumForSearch` and `DecOptComplete`"
