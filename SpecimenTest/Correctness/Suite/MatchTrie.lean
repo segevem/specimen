@@ -2,7 +2,8 @@ import SpecimenTest.Correctness.Suite.Prelude
 
 /-! Match trees (`specimen.matchTrees`, the rules' coverage trie): a split deeper than a recursive
 rule's pattern (`IPT`), a structure's constructor (`KVT`), and a rule that keeps its own match on an
-input the tree took apart (`LCR`); each worker proved sound and complete. -/
+input the tree took apart (`LCR`), and rules joined into one arm that differ only in an enumeration's
+value (`EA`, Cedar's `flatT`/`flatF`); each worker proved sound and complete. -/
 
 open Basalt Specimen.Correctness
 set_option specimen.autoDeriveDeps true
@@ -50,14 +51,27 @@ set_option specimen.completeAllSorts true in
 derive_mutual checker (fun a b => Rec a b)
 end LCR
 
+namespace EA
+inductive Mode where | flat | sparse
+  deriving DecidableEq
+inductive Out : Mode → Bool → Nat → List Nat → Prop where
+  | sparseT : ∀ k, Out .sparse true k []
+  | sparseOne : ∀ k, Out .sparse true k [k]
+  | flatT : ∀ k, Out .flat true k []
+  | flatF : ∀ k, Out .flat false k []
+set_option specimen.emitSound true in
+set_option specimen.emitComplete true in
+derive_mutual generator (fun m b k => ∃ ps, Out m b k ps)
+end EA
+
 /-! Every law axiom-clean. -/
 open Lean Elab Command in
 run_cmd do
   let env ← getEnv
   let laws := env.constants.toList.filterMap fun (n, _) =>
-    if [`IPT, `KVT, `LCR].any (·.isPrefixOf n) &&
+    if [`IPT, `KVT, `LCR, `EA].any (·.isPrefixOf n) &&
       ["sound", "complete", "checkSound"].contains n.getString! then some n else none
-  unless laws.length ≥ 3 do throwError "expected laws, got {laws}"
+  unless laws.length ≥ 4 do throwError "expected laws, got {laws}"
   for n in laws do
     let axs ← Lean.collectAxioms n
     unless axs.all (· ∈ [``propext, ``Quot.sound, ``Classical.choice]) do throwError "{n} depends on {axs}"

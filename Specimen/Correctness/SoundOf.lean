@@ -215,7 +215,34 @@ elab_rules : tactic | `(tactic| ctor_leaf) => withMainContext do
   -- tree has already taken apart, `(a, b) :: t = (k, v) :: r`): into its components' equations.
   evalTactic (← `(tactic| try injections))
   evalTactic (← `(tactic| try subst_vars))
-  ctorLeafCore true
+  let saved ← saveState
+  try ctorLeafCore true
+  catch ex =>
+    -- A value of an enumeration (`Bool`) the goal is about and nothing fixes: a match tree joins the
+    -- rules that differ only in it (`flatT`, `flatF`), so each of its values is a constructor's.
+    let enums ← withMainContext do
+      let ty ← instantiateMVars (← (← getMainGoal).getType)
+      let mut out : Array FVarId := #[]
+      for a in ty.getAppArgs do
+        let .fvar x := a | continue
+        if out.contains x then continue
+        let some (.inductInfo iv) := (← whnfR (← inferType a)).getAppFn.constName?.bind ((← getEnv).find? ·)
+          | continue
+        unless iv.numParams == 0 && iv.numIndices == 0 && !iv.isRec do continue
+        let nullary ← iv.ctors.allM fun c => return (← getConstInfoCtor c).numFields == 0
+        if nullary then out := out.push x
+      pure out
+    if enums.isEmpty then throw ex
+    saved.restore
+    let mut gs := [← getMainGoal]
+    for x in enums do
+      gs ← gs.flatMapM fun g => do return ((← g.cases x).map (·.mvarId)).toList
+    for g in gs do
+      setGoals [g]
+      evalTactic (← `(tactic| try subst_vars))
+      try ctorLeafCore true
+      catch _ => saved.restore; throw ex
+    setGoals []
 
 elab_rules : tactic | `(tactic| ctor_leaf_nested) => withMainContext do
   evalTactic (← `(tactic| try subst_vars))
