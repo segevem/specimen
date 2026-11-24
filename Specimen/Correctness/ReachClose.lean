@@ -430,7 +430,12 @@ partial def reachSolveCore (ctr : IO.Ref Nat) (headCache : IO.Ref (Std.HashMap E
   let sf ← active.anyM fun g => do surelyFalse (← instantiateMVars (← g.getType))
   let tf' ← IO.monoNanosNow
   (if reachStatsOn then bump "surelyFalse_us" ((tf' - tf) / 1000) else pure () : IO Unit)
-  if sf then return none
+  if sf then
+    for g in active do
+      if ← surelyFalse (← instantiateMVars (← g.getType)) then
+        trace[specimen.reach] "{depth} surely false: {← instantiateMVars (← g.getType)}"
+        break
+    return none
   let tt ← IO.monoNanosNow
   trace[specimen.reach] "{depth} {kind}: {← instantiateMVars (← g.getType)}"
   let tt' ← IO.monoNanosNow
@@ -643,19 +648,19 @@ partial def reachSolveCore (ctr : IO.Ref Nat) (headCache : IO.Ref (Std.HashMap E
       return (ty.getArg! 1).getAppFn.constName?
     let some head ← accHead (← g.getType) | return none
     let mut cands : Array (TacticM (List MVarId)) := #[]
+    -- a search's continuation, a conjunction of checks (`andOptList [...] = .ok true`), taken apart, as
+    -- a checker's case takes its own
+    let splitConj (gs : List MVarId) : TacticM (List MVarId) := gs.flatMapM fun g' => do
+      let ty ← instantiateMVars (← g'.getType)
+      unless (ty.find? (·.isAppOf ``DecOpt.andOptList)).isSome do return [g']
+      Lean.Elab.Tactic.run g' (evalTactic (← `(tactic| simp only [
+        Specimen.Correctness.andOptList_ok_true, List.mem_cons, List.mem_nil_iff, or_false,
+        forall_eq_or_imp, forall_eq, and_true, imp_false, not_false_eq_true])))
     if head == ``Specimen.CheckerSearch.search then
-      cands := cands.push (applyC ``CheckerSearchComplete.ok)
+      cands := cands.push (do splitConj (← applyC ``CheckerSearchComplete.ok))
     -- a search over the unconstrained values of a type: a value, chosen by the rest of the check
-    -- (its conjuncts taken apart, as a checker's case takes its own)
     if head == ``Specimen.CheckerSearchAll.search && specimen.reachExtended.get (← getOptions) then
-      cands := cands.push (do
-        let gs ← applyC ``checkerSearchAll_ok
-        gs.flatMapM fun g' => do
-          let ty ← instantiateMVars (← g'.getType)
-          unless (ty.find? (·.isAppOf ``DecOpt.andOptList)).isSome do return [g']
-          Lean.Elab.Tactic.run g' (evalTactic (← `(tactic| simp only [
-            Specimen.Correctness.andOptList_ok_true, List.mem_cons, List.mem_nil_iff, or_false,
-            forall_eq_or_imp, forall_eq, and_true, imp_false, not_false_eq_true]))))
+      cands := cands.push (do splitConj (← applyC ``checkerSearchAll_ok))
     -- a search with an enumerator of the block: by its `searchHits`/`searchTotal`, what it produces left
     -- to the induction hypothesis
     if head == ``Specimen.searchWorker then
@@ -892,6 +897,16 @@ partial def reachSolveCore (ctr : IO.Ref Nat) (headCache : IO.Ref (Std.HashMap E
       -- Or it waits for the other choices to fix it.
       if !waiting.contains g && rest.any (!waiting.contains ·) then
         return ← reachSolve ctr headCache facts (rest ++ [g]) deferred (depth + 1) (g :: waiting)
+      -- Last, a part of a split no call has a need for (its premise drawn with no size, from a total
+      -- producer, say): its need nothing beyond its floor.
+      if let some fp := gTy.find? (·.isAppOf `Specimen.Correctness.fillParts) then
+        if let some (_, ts) := (fp.getArg! 1).listLit? then
+          let open_ ← ts.filterM fun t => return (← instantiateMVars t).isMVar
+          unless open_.isEmpty do
+            return ← attempt (do
+              for t in open_ do
+                unless ← isDefEq t (mkNatLit 0) do throwError "no"
+              pure [g])
       return none
     attempt (do
       -- the cheap closers first; the bound's arithmetic only for a comparison of numbers, on the
