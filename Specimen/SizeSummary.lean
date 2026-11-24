@@ -35,8 +35,12 @@ structure Fact where
   c : Int
   deriving BEq, Repr, Inhabited
 
-def Fact.lemmaName (rel : Name) (f : Fact) : Name :=
-  rel ++ Name.mkSimple s!"specimen_size_{f.out}_{"_".intercalate (f.ins.map toString)}"
+/-- The lemma of `rel`'s fact `f`, as derived in module `mod`: the module in the name, as a worker's is,
+    so that two modules that do not import each other (both deriving for the same relation) declare
+    different lemmas, and a module importing both can. -/
+def Fact.lemmaName (rel : Name) (f : Fact) (mod : Name) : Name :=
+  let site := (toString mod).map fun c => if c == '.' then '_' else c
+  rel ++ Name.mkSimple s!"specimen_size_{f.out}_{"_".intercalate (f.ins.map toString)}__{site}"
 
 /-- A linear form in `sizeOf`s: each atom stands for the `sizeOf` of a term (or, under `natAtom`, a
     natural number). -/
@@ -154,7 +158,7 @@ partial def leq (ub : List (Expr × Lin)) (l r : Lin) (fuel : Nat := 6) : Bool :
 
 /-- A relation's arguments a fact is about: those that are values (not types, instances or proofs). -/
 def valueArgs (rel : Name) : MetaM (List Nat) := do
-  let ii ← getConstInfoInduct rel
+  let some (.inductInfo ii) := (← getEnv).find? rel | return []
   forallTelescopeReducing ii.type fun xs _ => do
     let mut out := []
     for h : i in [:xs.size] do
@@ -203,7 +207,8 @@ def checkCtor (rel : Name) (facts : Name → List Fact) (ctor : Name) (f : Fact)
 partial def summaries (rel : Name) (visiting : List Name := []) : MetaM (List Fact) := do
   if let some fs := (← cache.get)[rel]? then return fs
   if visiting.contains rel then return []
-  let ii ← getConstInfoInduct rel
+  -- (a relation that is a definition, `LT.lt`: no constructors to read facts off)
+  let some (.inductInfo ii) := (← getEnv).find? rel | return []
   if ii.all.length > 1 then return []
   let vals ← valueArgs rel
   -- the premises' relations' facts, first
@@ -263,13 +268,14 @@ def withNames {α} (xs : Array Expr) (names : Array Name) (k : MetaM α) : MetaM
     each, by structural recursion on the derivation; each constructor's case `have`s its premises'
     facts and the user's bounds it uses, then `simp only [sizeOf_spec …]` and `omega`. -/
 def lemmaCmds (rel : Name) (fs : List Fact) : MetaM (Array (TSyntax `command)) := do
+  let mod ← getMainModule
   let ii ← getConstInfoInduct rel
   let recursive ← ii.ctors.anyM fun c => do
     let ci ← getConstInfoCtor c
     forallTelescopeReducing ci.type fun xs _ => xs.anyM fun x => do
       return (← whnfR (← inferType x)).getAppFn.constName? == some rel
   let factsOf (r : Name) : MetaM (List (Fact × Name)) := do
-    if r == rel then return fs.map fun f => (f, f.lemmaName rel)
+    if r == rel then return fs.map fun f => (f, f.lemmaName rel mod)
     return ((← proved.get)[r]?).getD []
   let mut cmds := #[]
   for f in fs do
@@ -339,7 +345,7 @@ def lemmaCmds (rel : Name) (fs : List Fact) : MetaM (Array (TSyntax `command)) :
           let seq ← `(tactic| ($[$tacs]*))
           `(Lean.Parser.Term.matchAltExpr| | @$(mkIdent c) $pats* => by $seq:tactic)
       alts := alts.push alt
-    let name := mkIdent (`_root_ ++ f.lemmaName rel)
+    let name := mkIdent (`_root_ ++ f.lemmaName rel mod)
     let body ← `(match h with $alts:matchAlt*)
     let cmd ← if recursive then
         `(command| theorem $name:ident $bs* : $stmt := $body termination_by structural h)
@@ -351,6 +357,7 @@ def lemmaCmds (rel : Name) (fs : List Fact) : MetaM (Array (TSyntax `command)) :
     transaction: a block Lean rejects is retried fact by fact, and the facts not proved are dropped.
     Returns the proved facts. -/
 partial def proveFacts (rel : Name) (visiting : List Name := []) : CommandElabM (List (Fact × Name)) := do
+  let mod ← getMainModule
   if let some ps := (← proved.get)[rel]? then return ps
   if visiting.contains rel then return []
   let fs ← liftTermElabM (summaries rel)
@@ -368,8 +375,8 @@ partial def proveFacts (rel : Name) (visiting : List Name := []) : CommandElabM 
     for r in rs do let _ ← proveFacts r (rel :: visiting)
   let env ← getEnv
   -- (proved already, in an earlier module)
-  if fs.all fun f => env.contains (f.lemmaName rel) then
-    let ps := fs.map fun f => (f, f.lemmaName rel)
+  if fs.all fun f => env.contains (f.lemmaName rel mod) then
+    let ps := fs.map fun f => (f, f.lemmaName rel mod)
     proved.modify (·.insert rel ps)
     return ps
   let attempt (fs : List Fact) : CommandElabM Bool := do
@@ -381,7 +388,7 @@ partial def proveFacts (rel : Name) (visiting : List Name := []) : CommandElabM 
       for c in cmds do
         try elabCommand c catch e => logError e.toMessageData
     let env' ← getEnv
-    if errors (← get) == errors saved && fs.all fun f => env'.contains (f.lemmaName rel) then
+    if errors (← get) == errors saved && fs.all fun f => env'.contains (f.lemmaName rel mod) then
       return true
     if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
       IO.eprintln s!"=== SIZE LEMMAS REJECTED {rel}"
@@ -395,7 +402,7 @@ partial def proveFacts (rel : Name) (visiting : List Name := []) : CommandElabM 
   else
     for f in fs do
       if ← attempt [f] then ok := ok ++ [f]
-  let ps := ok.map fun f => (f, f.lemmaName rel)
+  let ps := ok.map fun f => (f, f.lemmaName rel mod)
   proved.modify (·.insert rel ps)
   return ps
 

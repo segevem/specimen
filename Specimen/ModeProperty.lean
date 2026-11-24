@@ -272,6 +272,11 @@ def finiteness : ModeProperty SearchFinite where
   ctors vs := ⟨vs.all (·.finite)⟩
   mode s v := do
     if !v.finite then return v
+    -- (a constructor with no schedule, a rule the derivation dropped: the mode is incomplete, not
+    -- finite, as `DeriveTotal` has it; else a mode that produces nothing would read as finite)
+    if let some (.inductInfo iv) := (← getEnv).find? s.key.inductiveName then
+      let scheduled := (s.baseSchedules ++ s.recSchedules).map (·.1)
+      unless iv.ctors.all scheduled.contains do return ⟨false⟩
     return ⟨Specimen.SizeChange.selfTerminates (← getEnv) s (← typeArgNames s)⟩
   guidesSearch := true
 

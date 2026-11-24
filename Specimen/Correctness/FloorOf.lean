@@ -135,11 +135,19 @@ def proveFloorSound (wN : Name) : TermElabM Unit := proveFloorSounds #[wN]
 initialize specimenFloorHook.set <| some fun gens => do
   -- TEMPORARY (timing): skip the floors' proofs
   if (← IO.getEnv "SPECIMEN_SKIP_FLOOR_PROOFS").isSome then return
+  -- (a failed proof's errors, which its tactics logged as they recovered, dropped with it: the floors
+  -- fall back to `0`, which needs no proof, and the warning says so)
+  let msgs := (← get).messages
   try
     if Lean.Option.get (← getOptions) specimen.parallelProofs && (← IO.getEnv "SPECIMEN_PAR_NO_FLOOR").isNone then
       if ← proveFloorSoundsParallel (gens.map (·.1)) then return
     liftTermElabM (proveFloorSounds (gens.map (·.1)))
   catch e =>
+    if (← IO.getEnv "SPECIMEN_REACH_FAILCTX").isSome then
+      let dropped := (← get).messages.toList.drop msgs.toList.length
+      for m in dropped.take 3 do
+        IO.eprintln s!"=== FLOOR FAIL {gens.map (·.1)}: {(← m.data.toString).take 3000}"
+    modify fun st => { st with messages := msgs }
     timerLog s!"    floor error: {(← e.toMessageData.toString).take 1500}"
     logWarning m!"specimen.deriveFloors: \
     {", ".intercalate (gens.toList.map (toString ·.1))} floors not proved lower bounds: {e.toMessageData}"

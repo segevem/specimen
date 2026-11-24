@@ -865,7 +865,9 @@ def completeBlock (gens : Array (Name × Name × List Nat)) (phase : CompletePha
         proveCompleteParallel w r is.toArray facts
       -- (over one inductive of a mutual group: `induction` does not take it, its recursor does, at
       -- `True` for the group's others)
-      else if !poly && (← getConstInfoInduct r).all.length > 1 then
+      else if !poly && (match (← getEnv).find? r with
+          | some (.inductInfo iv) => iv.all.length > 1
+          | _ => false) then
         liftTermElabM <| proveCompleteMutual #[(w, r, is.toArray)] facts
       else
         liftTermElabM <| proveComplete w r is.toArray facts

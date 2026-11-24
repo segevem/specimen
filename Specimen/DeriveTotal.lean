@@ -1375,7 +1375,8 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
     -- (derived already, on demand for an earlier component)
     if env.contains (ns ++ lawName w enum) || env.contains (lawName w enum) then continue
     let what := if enum then "enumerator" else "checker"
-    let indInfo ← getConstInfoInduct key.inductiveName
+    -- (a relation that is a definition, `LT.lt`, derived through what it unfolds to: not here)
+    let some (.inductInfo indInfo) := env.find? key.inductiveName | continue
     let rewrite (steps : List ScheduleStep) := (rewriteMutualCalls steps siblings).map fun
       | .Check (.Rec _ args) pol => .Check (.Rec w args) pol
       | .SuchThat vs (.Rec _ args) ps => .SuchThat vs (.Rec w args) ps
