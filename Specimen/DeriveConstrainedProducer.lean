@@ -2997,7 +2997,8 @@ def compileSpecComponents (components : List (List SpecKey))
         let some (.done indSched) := finalMemo[key]? | continue
         if indSched.alreadyExists || key.deriveSort != .Generator then continue
         let tF0 ← IO.monoNanosNow
-        let some (cmds, fallback) ← liftTermElabM (Specimen.DeriveFloors.floorCmds indSched globalName)
+        let some (cmds, fallback) ← liftTermElabM (Specimen.DeriveFloors.floorCmds indSched globalName
+            (compMeta.toList.map (·.1)))
           | continue
         let tF1 ← IO.monoNanosNow
         -- The candidates in turn (refined, then plain); one that does not elaborate (its recursion

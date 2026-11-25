@@ -1,4 +1,5 @@
 import Specimen.Correctness.SplitLaws
+import Specimen.Correctness.SoundOf
 
 /-!
 # The floor of a split
@@ -37,6 +38,7 @@ theorem minFloor_le {cs : List (Option Nat)} {c : Nat} (h : some c ∈ cs) : min
       · cases h; split <;> simp_all
       · obtain ⟨m, hm, hle⟩ := minFloorAux_le h
         simp only [hm]; omega
+
 
 end Specimen.Correctness
 
@@ -86,6 +88,28 @@ def alignFloorAtoms : TacticM Unit := withMainContext do
         | .mdata _ b => todo := b :: todo
         | _ => pure ()
       return out
+  -- (and the hypotheses' among themselves: two of them can state it in the two forms, the goal in
+  -- neither; the first form met is the one kept)
+  let outside (t : Expr) : Array Expr := Id.run do
+      let mut out : Array Expr := #[]
+      let mut todo : List Expr := [t]
+      while !todo.isEmpty do
+        let e := todo.head!
+        todo := todo.tail!
+        if e.hasLooseBVars then continue
+        if isFloor e then out := out.push e
+        match e with
+        | .app f a => todo := f :: a :: todo
+        | .mdata _ b => todo := b :: todo
+        | _ => pure ()
+      return out
+  let mut tgts := tgts
+  for d in ← getLCtx do
+    if d.isImplementationDetail then continue
+    let t ← instantiateMVars d.type
+    unless ← isProp t do continue
+    for e in outside t do
+      unless tgts.contains e do tgts := tgts.push e
   if tgts.isEmpty then return
   let mut g ← getMainGoal
   for d in ← getLCtx do
@@ -95,7 +119,8 @@ def alignFloorAtoms : TacticM Unit := withMainContext do
     let t' ← Meta.transform t (pre := fun e => do
       unless isFloor e do return .continue
       for tg in tgts do
-        if e != tg && e.getAppFn == tg.getAppFn then
+        if e == tg then return .continue
+        if e.getAppFn == tg.getAppFn then
           if ← withNewMCtxDepth (isDefEq e tg) then return .done tg
       return .continue)
     -- A copy at the end of the context: the goal's form may mention what was introduced after `d`.
@@ -104,9 +129,32 @@ def alignFloorAtoms : TacticM Unit := withMainContext do
       g := g'
   replaceMainGoal [g]
 
+/-- A proof of `prop` (a relation, or its negation) by a `@[specimen_check]` law, its test's premise
+    from the hypotheses (`(c.any …) = false` for a law's `(!(c.any …)) = true`). -/
+def byCheckLawProof (prop : Expr) : TacticM (Option Expr) := do
+  for l in (specimenCheckExt.getState (← getEnv)).toArray do
+    let saved ← saveState
+    let pv ← mkFreshExprMVar prop
+    let ok ← try
+        let gs ← Lean.Elab.Tactic.run pv.mvarId! (Lean.Elab.Tactic.withoutRecover (evalTactic (← `(tactic|
+          (apply $(mkIdent l):ident
+           all_goals first
+             | assumption
+             | (simp only [Bool.not_eq_eq_eq_not, Bool.not_true, Bool.not_false, Bool.not_eq_true',
+                  Bool.not_eq_false'] at *; assumption)
+             | (simp only [Bool.not_eq_eq_eq_not, Bool.not_true, Bool.not_false, Bool.not_eq_true',
+                  Bool.not_eq_false']; assumption))))))
+        pure gs.isEmpty
+      catch _ => pure false
+    if ok then
+      let pf ← instantiateMVars pv
+      unless pf.hasMVar || pf.hasSorry do return some pf
+    saved.restore
+  return none
+
 /-- A leaf of a floor's lower bound, `W.floor ins ≤ n`: some rule that applies costs at most `n`, given
 the floors of the calls the branch made and what its split drew. -/
-elab "floor_close" : tactic => withMainContext do
+elab "floor_close_core" : tactic => withMainContext do
   let g ← getMainGoal
   let ty ← whnfR (← instantiateMVars (← g.getType))
   unless ty.isAppOfArity ``LE.le 4 do throwError "floor_close: not a bound"
@@ -174,11 +222,31 @@ elab "floor_close" : tactic => withMainContext do
               break
             s.restore
         else if ← isProp c then
+          let mut found := false
           for d in ← getLCtx do
             if d.isImplementationDetail then continue
             if ← isDefEq d.type c then
               pfs := pfs.push (← Term.exprToSyntax d.toExpr)
+              found := true
               break
+          -- A guard the branch decided by a hand-written checker's test (`(c.any …) = false`): it, or
+          -- its negation, by the checker's `@[specimen_check]` law, from the test's hypothesis.
+          -- A closed guard (`NotFf .anyBool`): decided outright.
+          if !found && !c.hasFVar && !c.hasMVar then
+            for prop in [c, mkNot c] do
+              if found then break
+              let pv ← mkFreshExprMVar prop
+              let ok ← try
+                  let gs ← Lean.Elab.Tactic.run pv.mvarId! (Lean.Elab.Tactic.withoutRecover
+                    (evalTactic (← `(tactic| decide))))
+                  pure gs.isEmpty
+                catch _ => pure false
+              if ok then
+                pfs := pfs.push (← Term.exprToSyntax (← instantiateMVars pv))
+                found := true
+          unless found do
+            if let some pf ← byCheckLawProof c then pfs := pfs.push (← Term.exprToSyntax pf)
+            else if let some pf ← byCheckLawProof (mkNot c) then pfs := pfs.push (← Term.exprToSyntax pf)
       unless pfs.isEmpty do
         evalTactic (← `(tactic| try simp only [$[$pfs:term],*, ↓reduceIte, ite_true] at ⊢))
     -- The guards the branch refuted (`¬ x = y`): the floor's guard on each reduces.
@@ -226,5 +294,45 @@ elab "floor_close" : tactic => withMainContext do
       timerLog s!"  floor_close FAILED:\n{shown.take 6000}"
       throw e
   replaceMainGoal r
+
+
+/-- `floor_close_core`; failing that, on a goal whose floor matches on a value of an enumeration (a
+    `BoolType` the branch left open: the floor's rules each need one of its values), that value split,
+    each case closed in turn. -/
+elab "floor_close" : tactic => withMainContext do
+  let saved ← saveState
+  try evalTactic (← `(tactic| floor_close_core))
+  catch ex =>
+    let g ← getMainGoal
+    let enums ← g.withContext do
+      let tgt ← instantiateMVars (← g.getType)
+      let lctx ← getLCtx
+      let r ← IO.mkRef (#[] : Array FVarId)
+      -- (any of the goal's own variables of an enumeration type: the floor's matches on it appear
+      -- only once the floor is unfolded, which a failed attempt does not keep)
+      Meta.forEachExpr tgt fun d => do
+            let .fvar x := d | return
+            unless lctx.contains x do return
+            if (← r.get).contains x then return
+            let some (.inductInfo iv) := (← whnfR (← inferType d)).getAppFn.constName?.bind ((← getEnv).find? ·)
+              | return
+            unless iv.numParams == 0 && iv.numIndices == 0 && !iv.isRec do return
+            if ← iv.ctors.allM fun c => return (← getConstInfoCtor c).numFields == 0 then
+              r.modify (·.push x)
+      r.get
+    if (← IO.getEnv "SPECIMEN_FLOOR_DEBUG").isSome then IO.eprintln s!"=== FLOOR SPLIT enums {enums.size}"
+    if enums.isEmpty then throw ex
+    saved.restore
+    let mut gs := [← getMainGoal]
+    for x in enums do
+      gs ← gs.flatMapM fun g => do return ((← g.cases x).map (·.mvarId)).toList
+    for g in gs do
+      setGoals [g]
+      try evalTactic (← `(tactic| floor_close_core))
+      catch e =>
+        if (← IO.getEnv "SPECIMEN_FLOOR_DEBUG").isSome then
+          IO.eprintln s!"=== FLOOR SPLIT case failed: {(← e.toMessageData.toString).take 600}"
+        saved.restore; throw ex
+    setGoals []
 
 end Specimen.Correctness

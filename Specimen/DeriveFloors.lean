@@ -125,7 +125,7 @@ def relevantInputs (inputs : List Name) (rules : List (List ScheduleStep)) (know
 /-- The floor's definition, refined (`refined`: guards and relevance) or plain. -/
 def floorCmd (indSched : InductiveSchedule) (w : Name) (inputs : List Name)
     (allBinders : Array (TSyntax `Lean.Parser.Term.bracketedBinder)) (refined : Bool)
-    (wf : Bool := false) : TermElabM (Array (TSyntax `command)) := do
+    (wf : Bool := false) (siblings : List SpecKey := []) : TermElabM (Array (TSyntax `command)) := do
   let key := indSched.key
   let floorId := mkIdent (w ++ `floor)
   let env ← getEnv
@@ -135,14 +135,17 @@ def floorCmd (indSched : InductiveSchedule) (w : Name) (inputs : List Name)
   if refined && specimen.preferTotal.get (← getOptions) && specimen.emitTotal.get (← getOptions) then
     for steps in rules do
       for st in steps do
+        -- (not a premise of the component's own relations: the worker calls its sibling for it, not
+        -- a total producer, which the floor's guard would then not be about)
+        let sib (n : Name) := siblings.any (·.inductiveName == n)
         match st with
         | .Check (.NonRec (n, args)) _ =>
-          if n != ``Eq && !known.checks.contains (n, args) &&
+          if n != ``Eq && !sib n && !known.checks.contains (n, args) &&
               (← Specimen.hasTotalInstanceAt { inductiveName := n, outputIndices := [], deriveSort := .Checker } args) then
             known := { known with checks := known.checks ++ [(n, args)] }
         | .SuchThat [(v, _)] (.NonRec (n, args)) _ =>
           if let some i := args.idxOf? (.Unknown v) then
-            if (args.filter (· == .Unknown v)).length == 1 && !known.searches.contains ((n, args), v) &&
+            if (args.filter (· == .Unknown v)).length == 1 && !sib n && !known.searches.contains ((n, args), v) &&
                 (← Specimen.hasTotalInstanceAt { inductiveName := n, outputIndices := [i], deriveSort := .Enumerator } args) then
               known := { known with searches := known.searches ++ [((n, args), v)] }
         | _ => pure ()
@@ -219,7 +222,7 @@ def floorCmd (indSched : InductiveSchedule) (w : Name) (inputs : List Name)
 /-- The floor function `w.floor` for the schedule `indSched`, with `w.floorArgs`, the input positions
 it takes, as candidates to try in turn (refined, then plain), or `none` where the relation has type
 parameters. Its fallback, the constant `0` at every input, is the second component. -/
-def floorCmds (indSched : InductiveSchedule) (w : Name) :
+def floorCmds (indSched : InductiveSchedule) (w : Name) (siblings : List SpecKey := []) :
     TermElabM (Option (Array (Array (TSyntax `command)) × Array (TSyntax `command))) := do
   let key := indSched.key
   let indInfo ← getConstInfoInduct key.inductiveName
@@ -234,8 +237,8 @@ def floorCmds (indSched : InductiveSchedule) (w : Name) :
       let n := argNames[i]!
       inputs := inputs ++ [n]
       binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent n) : $(← PrettyPrinter.delab ty))))
-    let refined ← floorCmd indSched w inputs binders true
-    let refinedWF ← floorCmd indSched w inputs binders true (wf := true)
+    let refined ← floorCmd indSched w inputs binders true (siblings := siblings)
+    let refinedWF ← floorCmd indSched w inputs binders true (wf := true) (siblings := siblings)
     let plain ← floorCmd indSched w inputs binders false
     let floorId := mkIdent (w ++ `floor)
     let argsId := mkIdent (w ++ `floorArgs)
