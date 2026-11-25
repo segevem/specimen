@@ -200,10 +200,24 @@ elab "floor_close_core" : tactic => withMainContext do
     -- producer's premise has a value, true by the leaf's hypothesis about the value the branch used.
     withMainContext do
       let tgt ← instantiateMVars (← getMainTarget)
-      let condsRef ← IO.mkRef (#[] : Array Expr)
-      Meta.forEachExpr tgt fun e => do
-        if e.isAppOfArity ``ite 5 then condsRef.modify (·.push (e.getArg! 1))
-      let conds ← condsRef.get
+      -- (a plain walk of the term: `Meta.forEachExpr` opens binders with variables of its own, which a
+      -- guard found under one would then mention outside it; one under a binder has loose ones here,
+      -- and is passed over below)
+      let conds : Array Expr := Id.run do
+        let mut out : Array Expr := #[]
+        let mut todo : List Expr := [tgt]
+        while !todo.isEmpty do
+          let e := todo.head!
+          todo := todo.tail!
+          if e.isAppOfArity ``ite 5 then out := out.push (e.getArg! 1)
+          match e with
+          | .app f a => todo := f :: a :: todo
+          | .mdata _ b => todo := b :: todo
+          | .lam _ t b _ | .forallE _ t b _ => todo := t :: b :: todo
+          | .letE _ t v b _ => todo := t :: v :: b :: todo
+          | .proj _ _ b => todo := b :: todo
+          | _ => pure ()
+        return out
       let mut pfs : Array Term := #[]
       for c in conds do
         if c.hasLooseBVars then continue
@@ -303,6 +317,8 @@ elab "floor_close" : tactic => withMainContext do
   let saved ← saveState
   try evalTactic (← `(tactic| floor_close_core))
   catch ex =>
+    -- (the goal as it was: a failed attempt leaves goals whose variables the split cannot name)
+    saved.restore
     let g ← getMainGoal
     let enums ← g.withContext do
       let tgt ← instantiateMVars (← g.getType)
@@ -322,8 +338,7 @@ elab "floor_close" : tactic => withMainContext do
       r.get
     if (← IO.getEnv "SPECIMEN_FLOOR_DEBUG").isSome then IO.eprintln s!"=== FLOOR SPLIT enums {enums.size}"
     if enums.isEmpty then throw ex
-    saved.restore
-    let mut gs := [← getMainGoal]
+    let mut gs := [g]
     for x in enums do
       gs ← gs.flatMapM fun g => do return ((← g.cases x).map (·.mvarId)).toList
     for g in gs do
