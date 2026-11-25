@@ -171,6 +171,12 @@ def hasTotalInstanceAt (key : SpecKey) (siteArgs : List ConstructorExpr) : MetaM
           if (← whnfD (← inferType mv)).isSort then
             if let some e ← groundExpr? siteArgs[i]! then
               discard <| isDefEq mv e
+        -- (an instance argument, once the types it is about are fixed: synthesized, so that a check of
+        -- `@LT.lt Nat ?inst a b` finds `Nat.decLt`)
+        if (← isClass? (← instantiateMVars (← inferType mv))).isSome then
+          let ty ← instantiateMVars (← inferType mv)
+          unless ty.hasExprMVar do
+            if let some inst ← synthInstance? ty then discard <| isDefEq mv inst
         args := args.push mv
         t := .app t mv
       match key.deriveSort, key.outputIndices with
@@ -246,7 +252,8 @@ def siteFinite (dep : SpecKey → MetaM SearchFinite) (key : SpecKey) (args : Li
     MetaM Bool := do
   if (← dep key).finite then return true
   if (← IO.getEnv "SPECIMEN_KEYLEVEL_TOTALS").isSome then return false
-  unless key.deriveSort == .Enumerator && (← hasTypeParams key.inductiveName) do return false
+  unless ← hasTypeParams key.inductiveName do return false
+  let key := if key.deriveSort == .Generator then { key with deriveSort := .Enumerator } else key
   hasTotalInstanceAt key args
 
 /-- **Finiteness**: whether a checker's or enumerator's chosen schedules search only finitely —
@@ -258,15 +265,29 @@ def siteFinite (dep : SpecKey → MetaM SearchFinite) (key : SpecKey) (args : Li
 def finiteness : ModeProperty SearchFinite where
   name := `finite
   unknown := ⟨true⟩
+  -- (a mode with an instance of its own, hand-written or from an earlier module: total iff it has a
+  -- total instance, `Decidable` for a checker, `TotalFor` for a producer (a generator's mode as its
+  -- enumerator's: the same program). An earlier module made one exactly where it found the mode finite;
+  -- a hand-written instance is taken as it is)
+  -- (a check of a proposition that is not a relation, `k ≤ k'`: its `Decidable` at the site, which
+  -- the total program's `if` takes and Lean finds when it elaborates it)
   given k := do
-    if k.deriveSort == .Enumerator then return ⟨← hasTotalInstance k⟩ else return ⟨true⟩
+    if k.deriveSort == .Checker && !(← isInductive k.inductiveName) then return ⟨true⟩
+    let k := if k.deriveSort == .Generator then { k with deriveSort := .Enumerator } else k
+    return ⟨← hasTotalInstance k⟩
   failed := ⟨false⟩
   step dep st := match st with
     -- a value drawn from a finite type: all of them searched
     | .Unconstrained _ (.NonRec (n, [])) _ => return ⟨← isFiniteType n⟩
     | .Unconstrained .. => pure ⟨false⟩
-    | .SuchThat _ (.NonRec (_, args)) _ | .Check (.NonRec (_, args)) _ =>
+    -- (what `DeriveTotal` cannot make total, as it has it (`unsupported`): a value chosen inside an
+    -- argument, not as the argument itself; a negated recursive check)
+    | .SuchThat vs (.NonRec (_, args)) _ => do
+      if !(vs.all fun (v, _) => args.any fun | .Unknown u => u == v | _ => false) then return ⟨false⟩
       return ⟨← (ModeProperty.stepDeps st).allM fun k => siteFinite dep k args⟩
+    | .Check (.NonRec (_, args)) _ =>
+      return ⟨← (ModeProperty.stepDeps st).allM fun k => siteFinite dep k args⟩
+    | .Check (.Rec ..) false | .Check (.MutRec ..) false => pure ⟨false⟩
     | _ => pure ⟨true⟩
   sched vs := ⟨vs.all (·.finite)⟩
   ctors vs := ⟨vs.all (·.finite)⟩

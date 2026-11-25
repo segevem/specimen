@@ -548,6 +548,15 @@ partial def reachSolveCore (ctr : IO.Ref Nat) (headCache : IO.Ref (Std.HashMap E
             g.refl
             pure []]
       if let some d ← firstOf picks then return some d
+    -- a conjunction of checks, as a search's continuation leaves one once its witness is fixed
+    -- (`match w with | C .. => andOptList [...]`, reduced): its checks, each then decided
+    let lhs := (← whnfR (← instantiateMVars (← g.getType))).getArg! 1
+    if lhs.isAppOf ``DecOpt.andOptList then
+      if let some d ← firstOf [Lean.Elab.Tactic.run g (evalTactic (← `(tactic| (
+          rw [Specimen.Correctness.andOptList_ok_true]
+          simp only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq,
+            and_true]))))] then
+        return some d
     if let some d ← firstOf [
         (do g.refl; pure []),
         (Lean.Elab.Tactic.run g (evalTactic (← `(tactic|

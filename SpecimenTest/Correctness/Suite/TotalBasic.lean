@@ -113,12 +113,26 @@ derive_mutual checker (fun k m => PosAt k m)
 -- a later binding of the key: the search must go past the first
 #guard decide (PosAt 1 ⟨[(1, 0), (1, 3)]⟩)
 
-/-! A premise with a hand-written `DecOpt` and no `Decidable`: its total checker is derived on demand. -/
+/-! A premise with hand-written instances: total as they say, here by a `Decidable` (a `DecOpt`
+    alone, the fuelled interface, makes no total checker of it). -/
 inductive InL : Nat → List Nat → Prop where
   | head (x : Nat) (xs : List Nat) : InL x (x :: xs)
   | tail (x y : Nat) (xs : List Nat) : InL x xs → InL x (y :: xs)
 
 instance : DecOpt (InL x l) := ⟨fun _ => .ok (l.contains x)⟩
+
+theorem inL_iff {x : Nat} {l : List Nat} : InL x l ↔ x ∈ l := by
+  constructor
+  · intro h; induction h <;> simp_all
+  · intro h
+    induction l with
+    | nil => simp at h
+    | cons y ys ih =>
+      by_cases hxy : x = y
+      · subst hxy; exact .head _ _
+      · exact .tail _ _ _ (ih (by simp_all))
+
+instance : Decidable (InL x l) := decidable_of_iff _ inL_iff.symm
 
 inductive Both : Nat → List Nat → List Nat → Prop where
   | mk (x : Nat) (l₁ l₂ : List Nat) : InL x l₁ → InL x l₂ → Both x l₁ l₂

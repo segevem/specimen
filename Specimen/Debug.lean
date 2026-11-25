@@ -149,6 +149,12 @@ register_option specimen.deriveFloors : Bool := {
     `W.dec : inputs → Bool`, with `W.dec_iff` and a `Decidable` instance; an enumerator's, a program at
     any monad `W.run` (`Specimen.TotalFor`), with `W.run_holds` and a `TotalFor` instance. One it
     cannot keeps only its fuelled worker. Off by default. -/
+register_option specimen.totalWeightSize : Nat := {
+  defValue := 10
+  descr := "the size a derived total program's rules are weighted at (its generator's weight function and \
+    `specimen.weightModifier`, each weight at least 1): a total program has no size of its own"
+}
+
 register_option specimen.emitTotal : Bool := {
   defValue := false
   descr := "derive total checkers and enumerators (no fuel, no size) with their laws and Decidable/TotalFor instances, where a termination argument is found"
@@ -159,7 +165,7 @@ register_option specimen.emitTotal : Bool := {
     it (its program run as the generator, `TotalFor.run`), not from the premise's sized generator: exact,
     and taking no size. Off by default: it changes the generators' distributions. -/
 register_option specimen.preferTotal : Bool := {
-  defValue := false
+  defValue := true
   descr := "draw a generator's premises that have total producers from them (TotalFor.run), not from their sized generators"
 }
 

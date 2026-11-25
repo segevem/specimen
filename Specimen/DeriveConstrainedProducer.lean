@@ -1653,6 +1653,31 @@ private partial def synthExternalConstraints (indName : Name) (args : List Const
     try buildSynth 0 (.const indName indLevels) #[] 0
     catch _ => pure #[]
 
+/-- Whether some rule of `scheds` outputs a value it invents: drawn unconstrained, taken apart from
+    one that is, or produced by a mode that invents its own (`InductiveSchedule.inventsOutput`; a mode
+    not derived yet, or one an instance serves, taken not to). -/
+def schedulesInventOutput (memo : Std.HashMap SpecKey MemoEntry) (scheds : List (Name × Schedule)) :
+    Bool :=
+  scheds.any fun (_, (steps, sort)) =>
+    let outs := match sort with | .ProducerSchedule _ conc => conc | _ => []
+    let invented := steps.foldl (init := ({} : Std.HashSet Name)) fun acc st => match st with
+      | .Unconstrained n _ _ => acc.insert n
+      | .Match _ n p => if acc.contains n then (MExp.patternVars p).foldl (·.insert ·) acc else acc
+      | .SuchThat vs (.NonRec (rel, args)) ps =>
+        let outIdxs := vs.filterMap fun (n, _) =>
+          args.findIdx? fun a => match a with | .Unknown v => v == n | _ => false
+        let ds := match ps with | .Generator => DeriveSort.Generator | .Enumerator => .Enumerator
+        let invents := match memo[({ inductiveName := rel, outputIndices := outIdxs, deriveSort := ds } : SpecKey)]? with
+          | some (.done d) => d.inventsOutput
+          | _ => false
+        if invents then vs.foldl (fun a (n, _) => a.insert n) acc else acc
+      | _ => acc
+    outs.any fun o => (varsInConstructorExpr o).any invented.contains
+
+/-- A spec's type-class requirements: each class with the position, among the relation's arguments, of
+    the type parameter it is on. -/
+abbrev ParamConstraints := Array (Name × Nat)
+
 /-- Compute constraints for a single spec given a map of already-computed dep constraints.
     `depConstraintMap` contains constraints for internal deps (specs in the same derive_mutual).
     For external deps (not in the map), uses synthesis to discover constraints.
@@ -1661,12 +1686,22 @@ private partial def synthExternalConstraints (indName : Name) (args : List Const
     constraints for sibling specs in the same SCC. Pass `none` for non-mutual specs. -/
 def computeSpecConstraints (indSched : InductiveSchedule)
     (typeParamNames : Array Name) (ownDeriveSort : DeriveSort)
-    (depConstraintMap : Std.HashMap SpecKey (Array Name))
-    (siblingConstraints : Option (Std.HashMap SpecKey (Array Name)) := none)
-    : TermElabM (Array Name) := do
+    (depConstraintMap : Std.HashMap SpecKey ParamConstraints)
+    (siblingConstraints : Option (Std.HashMap SpecKey ParamConstraints) := none)
+    : TermElabM ParamConstraints := do
   if typeParamNames.isEmpty then return #[]
   let typeParamSet := Std.HashSet.ofArray typeParamNames
-  let mut constraints : Std.HashSet Name := {}
+  -- (class, position of the type parameter among the relation's arguments)
+  let mut constraints : Std.HashSet (Name × Nat) := {}
+  let posOf (n : Name) : Option Nat := indSched.argNames.idxOf? n
+  -- each class on each type parameter of `refs`
+  let onRefs (cs : Array Name) (refs : Std.HashSet Name) : Array (Name × Nat) :=
+    cs.flatMap fun c => refs.toArray.filterMap fun n => (posOf n).map (c, ·)
+  -- a callee's constraints, each on the type parameters its argument at that position mentions
+  let through (depCs : ParamConstraints) (args : List ConstructorExpr) : Array (Name × Nat) :=
+    depCs.flatMap fun (c, i) => match args[i]? with
+      | some a => onRefs #[c] (extractTypeParamRefs typeParamSet a)
+      | none => #[]
   let allScheds := indSched.baseSchedules ++ indSched.recSchedules
   let allSteps := allScheds.flatMap (fun (_, (steps, _)) => steps)
   for step in allSteps do
@@ -1691,47 +1726,48 @@ def computeSpecConstraints (indSched : InductiveSchedule)
         pure ()  -- shouldn't happen, but guard
       else if typeParamNames.contains indName then
         -- Bare type param: add own-sort class directly
-        constraints := constraints.insert tcName
+        for x in onRefs #[tcName] (Std.HashSet.ofList [indName]) do constraints := constraints.insert x
       else if !refs.isEmpty then
-        -- Compound type containing type params: synthesis to discover requirements
+        -- Compound type containing type params: synthesis to discover requirements, on the
+        -- parameters it mentions
         let found ← synthExternalConstraints indName args typeParamNames tcName
-        for c in found do constraints := constraints.insert c
+        for x in onRefs found refs do constraints := constraints.insert x
     | .Unconstrained _ (.Rec ..) _ => pure ()
-    | .Unconstrained _ (.MutRec sibName _) _ =>
+    | .Unconstrained _ (.MutRec sibName sargs) _ =>
       if let some sibs := siblingConstraints then
         let sibKey : SpecKey := { inductiveName := sibName, outputIndices := [], deriveSort := ownDeriveSort }
         if let some sibCs := sibs[sibKey]? then
-          for c in sibCs do constraints := constraints.insert c
+          for x in through sibCs sargs do constraints := constraints.insert x
     | .Check (.NonRec (indName, args)) _ =>
       let refs := args.foldl (fun acc a => acc.union (extractTypeParamRefs typeParamSet a)) ({} : Std.HashSet Name)
       if !refs.isEmpty then
         -- Eq/Ne checks require DecidableEq on the type param
         if indName == ``Eq || indName == ``Ne then
-          constraints := constraints.insert ``DecidableEq
+          for x in onRefs #[``DecidableEq] refs do constraints := constraints.insert x
         else
           -- Look up dep constraints from our map first (internal dep)
           let depKey : SpecKey := { inductiveName := indName, outputIndices := [], deriveSort := .Checker }
           match depConstraintMap[depKey]? with
-          | some depCs => for c in depCs do constraints := constraints.insert c
+          | some depCs => for x in through depCs args do constraints := constraints.insert x
           | none =>
             -- Check sibling constraints (mutual block)
             let fromSibling := siblingConstraints.bind (·[depKey]?)
             match fromSibling with
-            | some depCs => for c in depCs do constraints := constraints.insert c
+            | some depCs => for x in through depCs args do constraints := constraints.insert x
             | none =>
               -- External dep: use synthesis
               let found ← synthExternalConstraints indName args typeParamNames ``DecOpt
               if found.isEmpty then
                 -- Synthesis failed; fall back to checker defaults
-                constraints := constraints.insert ``Enum |>.insert ``DecidableEq
+                for x in onRefs #[``Enum, ``DecidableEq] refs do constraints := constraints.insert x
               else
-                for c in found do constraints := constraints.insert c
+                for x in onRefs found refs do constraints := constraints.insert x
     | .Check (.Rec ..) _ => pure ()
-    | .Check (.MutRec sibName _) _ =>
+    | .Check (.MutRec sibName sargs) _ =>
       if let some sibs := siblingConstraints then
         let sibKey : SpecKey := { inductiveName := sibName, outputIndices := [], deriveSort := .Checker }
         if let some sibCs := sibs[sibKey]? then
-          for c in sibCs do constraints := constraints.insert c
+          for x in through sibCs sargs do constraints := constraints.insert x
     | .SuchThat vs (.NonRec (indName, args)) ps =>
       -- the type parameters the step's arguments mention, and those its outputs' types do: an output
       -- of a type parameter's type may show it nowhere else (`a = b` has it only as `Eq`'s implicit
@@ -1752,7 +1788,10 @@ def computeSpecConstraints (indSched : InductiveSchedule)
         let known := (depConstraintMap[depKey]? <|> siblingConstraints.bind (·[depKey]?)).filter
           fun cs => !cs.isEmpty || outTyRefs.isEmpty
         match known with
-        | some depCs => for c in depCs do constraints := constraints.insert c
+        | some depCs =>
+          for x in through depCs args do constraints := constraints.insert x
+          -- (a parameter only an output's type shows: the callee's classes on it too)
+          for x in onRefs (depCs.map (·.1)) outTyRefs do constraints := constraints.insert x
         | none =>
           do
             let tcName := match ps with
@@ -1774,13 +1813,13 @@ def computeSpecConstraints (indSched : InductiveSchedule)
                 if f.isEmpty then synthExternalConstraints indName args typeParamNames tcName outNames touched
                 else pure f
               | none => synthExternalConstraints indName args typeParamNames tcName outNames touched
-            for c in found do constraints := constraints.insert c
+            for x in onRefs found refs do constraints := constraints.insert x
     | .SuchThat _ (.Rec ..) _ => pure ()
-    | .SuchThat _ (.MutRec sibName _) _ =>
+    | .SuchThat _ (.MutRec sibName sargs) _ =>
       if let some sibs := siblingConstraints then
         let sibKey : SpecKey := { inductiveName := sibName, outputIndices := [], deriveSort := ownDeriveSort }
         if let some sibCs := sibs[sibKey]? then
-          for c in sibCs do constraints := constraints.insert c
+          for x in through sibCs sargs do constraints := constraints.insert x
     | _ => pure ()
   return constraints.toArray
 
@@ -1789,8 +1828,8 @@ def computeSpecConstraints (indSched : InductiveSchedule)
     all its non-mutual deps already have their constraints computed.
     For mutual blocks, uses fixed-point iteration until stable. -/
 def propagateConstraints (components : List (List SpecKey))
-    (memo : Std.HashMap SpecKey MemoEntry) : TermElabM (Std.HashMap SpecKey (Array Name)) := do
-  let mut result : Std.HashMap SpecKey (Array Name) := {}
+    (memo : Std.HashMap SpecKey MemoEntry) : TermElabM (Std.HashMap SpecKey ParamConstraints) := do
+  let mut result : Std.HashMap SpecKey ParamConstraints := {}
   for comp in components do
     if comp.length == 1 then
       -- Single-spec component: compute directly using already-computed dep constraints
@@ -1813,7 +1852,7 @@ def propagateConstraints (components : List (List SpecKey))
       | _ => result := result.insert key #[]
     else
       -- Mutual block: fixed-point iteration
-      let mut sibMap : Std.HashMap SpecKey (Array Name) := {}
+      let mut sibMap : Std.HashMap SpecKey ParamConstraints := {}
       for key in comp do sibMap := sibMap.insert key #[]
       let mut changed := true
       while changed do
@@ -1845,7 +1884,7 @@ def propagateConstraints (components : List (List SpecKey))
     `siblings` is the list of specs in the same mutual block (for rewriting to Source.MutRec). -/
 def compileInductiveSchedule (indSched : InductiveSchedule)
     (globalName : Name) (siblings : List (Name × List Nat × Name × DeriveSort))
-    (requiredConstraints : Option (Array Name) := none)
+    (requiredConstraints : Option ParamConstraints := none)
     : TermElabM (TSyntax `command × TSyntax `command) := do
   let key := indSched.key
   let indInfo ← getConstInfoInduct key.inductiveName
@@ -2252,6 +2291,8 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
       let mut rec_ : List (Name × Schedule) := []
       let mut deps : Array ScheduleDep := #[]
       let mut ctorStats : List (Name × Nat × Nat × Score) := []
+      -- the constructors with no schedule, and why: a mode without one of its rules is not derived
+      let mut dropped : Array MessageData := #[]
 
       for ctorName in indInfo.ctors do
         try
@@ -2270,6 +2311,10 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
           match resultOption with
           | some result =>
             let (scheduleSteps, scheduleSort) := result.schedule
+            -- (debugging: `SPECIMEN_SCHEDDBG=<constructor suffix>`, each chosen schedule of it and its score)
+            if let some c := (← IO.getEnv "SPECIMEN_SCHEDDBG") then
+              if ctorName.toString.endsWith c then
+                IO.eprintln s!"SCHEDDBG {key.inductiveName}{key.outputIndices} {repr key.deriveSort} {ctorName}: {((repr result.score).pretty 400).replace "\n" " "}\n  {scheduleSteps.map fun st => ((repr st).pretty 400).replace "\n" " "}"
             ctorStats := ctorStats ++ [(ctorName, ctorElapsed, result.schedulesConsidered, result.score)]
             let rewrittenSteps := scheduleRewriter scheduleSteps
             let schedule := (rewrittenSteps, scheduleSort)
@@ -2285,10 +2330,14 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
           | none =>
             trace[specimen.droppedCtors] m!"dropped {ctorName} from {key.inductiveName}\
               {key.outputIndices} as {repr key.deriveSort}: no schedule found"
+            dropped := dropped.push m!"{ctorName}: no schedule found"
         catch e =>
-          -- Still dropped, as before; see `specimen.droppedCtors` for why this at least says so.
           trace[specimen.droppedCtors] m!"dropped {ctorName} from {key.inductiveName}\
             {key.outputIndices} as {repr key.deriveSort}: {e.toMessageData}"
+          dropped := dropped.push m!"{ctorName}: {e.toMessageData}"
+      unless dropped.isEmpty do
+        throwError m!"{key.inductiveName}{key.outputIndices} has no schedule for \
+          {MessageData.joinSep dropped.toList "; "}"
       return (base, rec_, deps, freshUnknowns.toList, freshRecFnName, ctorStats)
 
     let (base, rec_, deps, fNames, (rFnName, ctorStats)) := results
@@ -2314,6 +2363,7 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
       score := score
       derivationTimeUs := elapsed
       ctorStats := ctorStats
+      inventsOutput := schedulesInventOutput (← memo.get) (base ++ rec_)
     }
     memo.modify (·.insert key (.done indSched))
     -- (`specimen.emitTotal`: its finiteness, from its dependencies', for the scorer to read)
@@ -2787,116 +2837,6 @@ def specimenWorkerName (indName : Name) (outIdxs : List Nat) (ds : DeriveSort)
   let tag := (mod ++ currNs).toString.replace "." "_"
   Name.mkSimple s!"specimen_{sort}_{indName.toString.replace "." "_"}{idxs}__{tag}"
 
-/-- The relations the total workers of `comp` check and search with, as checker and enumerator
-    modes; and its generators' premises, which a total producer may serve (`specimen.preferTotal`). -/
-def totalDepKeys (comp : Array (SpecKey × Name × InductiveSchedule)) :
-    TermElabM (List (SpecKey × List ConstructorExpr)) := do
-  let mut out : List (SpecKey × List ConstructorExpr) := []
-  for (key, _, s) in comp do
-    unless key.deriveSort == .Checker || key.deriveSort == .Enumerator ||
-        (key.deriveSort == .Generator && specimen.preferTotal.get (← getOptions)) do continue
-    for (_, (steps, _)) in s.baseSchedules ++ s.recSchedules do
-      for (step, j) in steps.zipIdx do
-        -- a search whose value a later call takes (one of the component's, possibly), and that a
-        -- size summary bounds, decides its premise again (`TotalFor.anyD`): the relation's checker too
-        if let .SuchThat [(v, _)] (.NonRec (r, rArgs)) .Enumerator := step then
-          let later := steps.drop (j + 1) |>.any fun
-            | .Check (.Rec _ as) _ | .Check (.MutRec _ as) _
-            | .SuchThat _ (.Rec _ as) _ | .SuchThat _ (.MutRec _ as) _
-            | .Check (.NonRec (_, as)) _ | .SuchThat _ (.NonRec (_, as)) _ =>
-              as.any fun a => (varsInConstructorExpr a).contains v
-            | _ => false
-          if later && r != ``Eq && (← isInductive r) && !(← Specimen.SizeSummary.summaries r).isEmpty then
-            let k : SpecKey := { inductiveName := r, outputIndices := [], deriveSort := .Checker }
-            if !out.any (·.1 == k) then out := out ++ [(k, rArgs)]
-        let k? : Option (SpecKey × List ConstructorExpr) := match step with
-          | .Check (.NonRec (r, args)) _ => some ({ inductiveName := r, outputIndices := [], deriveSort := .Checker }, args)
-          | .SuchThat vs (.NonRec (r, args)) _ =>
-            (vs.mapM fun (vt : Name × Option ConstructorExpr) => args.idxOf? (ConstructorExpr.Unknown vt.1)).map fun (is : List Nat) =>
-              ({ inductiveName := r, outputIndices := is.mergeSort, deriveSort := .Enumerator }, args)
-          | _ => none
-        if let some (k, args) := k? then
-          -- (equalities are decided by `DecidableEq`; the component's own modes are its calls)
-          if k.inductiveName != ``Eq && (← isInductive k.inductiveName) && !out.any (·.1 == k) &&
-              !comp.any (fun (k', _, _) => k'.inductiveName == k.inductiveName &&
-                k'.outputIndices == k.outputIndices && k'.deriveSort == k.deriveSort) then
-            out := out ++ [(k, args)]
-  return out
-
-/-- Total workers for what `comp`'s total workers need and has no total instance (a relation with a
-    hand-written `DecOpt`, say): its schedules derived afresh, its components given total workers
-    first, in dependency order. `seen` is what has been tried. A mode the scheduling-time fixpoint
-    found infinite in `main` is not tried: its total worker would be its scorer's pick, which that
-    found infinite (a generator's premise: its generator mode, under `specimen.preferTotal`). -/
-partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule))
-    (seen : IO.Ref (Std.HashSet SpecKey)) (main : Std.HashMap SpecKey MemoEntry := {}) :
-    CommandElabM Unit := do
-  let infiniteIn (k : SpecKey) : Bool := match main[k]? with
-    | some (MemoEntry.done s) => !s.alreadyExists && !((Specimen.finiteness.stored s).getD ⟨true⟩).finite
-    | _ => false
-  for (key, args) in ← liftTermElabM (totalDepKeys comp) do
-    if (← seen.get).contains key then continue
-    seen.modify (·.insert key)
-    if infiniteIn key || (key.deriveSort == .Enumerator && infiniteIn { key with deriveSort := .Generator }) then
-      if Lean.Option.get (← getOptions) specimen.reportTotal then
-        logInfo m!"{key.inductiveName}{key.outputIndices}: no total worker (found infinite in scheduling)"
-      continue
-    -- (at a use site's types: a polymorphic relation's total can need its type arguments' classes)
-    if ← liftTermElabM (Specimen.hasTotalInstanceAt key args) then continue
-    -- a hand-written check complete and refutation-complete at every size: decided by it
-    if key.deriveSort == .Checker && key.outputIndices.isEmpty then
-      if let some cmd ← liftTermElabM (Specimen.DeriveTotal.decOptDecidableCmd key.inductiveName) then
-        try elabCommand cmd; continue catch e => logError e.toMessageData
-    let memo ← IO.mkRef ({} : Std.HashMap SpecKey MemoEntry)
-    -- (optional: a mode whose schedules cannot be derived, through a premise that is not a
-    -- relation, say, has no total worker)
-    -- (an error logged, not thrown, is one too: the state restored)
-    let saved ← get
-    let errs (st : Command.State) := (st.messages.toList.filter (·.severity == .error)).length
-    let tD0 ← IO.monoMsNow
-    let ok ← try
-        let _ ← liftTermElabM <| deriveBestInductiveSchedule key memo (force := true)
-        pure (errs (← get) == errs saved)
-      catch _ => pure false
-    if Lean.Option.get (← getOptions) specimen.reportPhaseTimers then
-      timerLog s!"  etd derive {key.inductiveName.getString!}{key.outputIndices} {repr key.deriveSort}: {(← IO.monoMsNow) - tD0} ms, {(← memo.get).size} modes, ok {ok}"
-    unless ok do
-      set saved
-      if Lean.Option.get (← getOptions) specimen.reportTotal then
-        logInfo m!"{key.inductiveName}{key.outputIndices}: no total worker (its schedules could not be derived)"
-      continue
-    let memoV ← memo.get
-    let used ← (collectUsedDeps key memoV).toList.filterM fun k => do
-      -- (a relation, not a definition such as `LT.lt`)
-      unless ← liftTermElabM (isInductive k.inductiveName) do return false
-      return match memoV[k]? with
-        | some (MemoEntry.done s) => !s.alreadyExists && (k.deriveSort == .Checker || k.deriveSort == .Enumerator)
-        | _ => false
-    let saved ← get
-    let tS0 ← IO.monoMsNow
-    let ok ← try
-      for c in computeSpecSCC used memoV do
-        let seenNow ← seen.get
-        let c := c.filter fun k => !seenNow.contains k || k == key
-        let ns ← getCurrNamespace
-        let mod ← getMainModule
-        let members := c.toArray.filterMap fun k => match memoV[k]? with
-          | some (MemoEntry.done s) => some (k, specimenWorkerName k.inductiveName k.outputIndices k.deriveSort ns mod, s)
-          | _ => none
-        if members.isEmpty then continue
-        for (k, _, _) in members do seen.modify (·.insert k)
-        ensureTotalDeps members seen main
-        let siblings := members.toList.map fun (k, gn, _) => (k.inductiveName, k.outputIndices, gn, k.deriveSort)
-        Specimen.DeriveTotal.deriveTotals members siblings
-      pure (errs (← get) == errs saved)
-    catch _ => pure false
-    if Lean.Option.get (← getOptions) specimen.reportPhaseTimers then
-      timerLog s!"  etd totals {key.inductiveName.getString!}{key.outputIndices} {repr key.deriveSort}: {(← IO.monoMsNow) - tS0} ms (incl. nested), {used.length} used, ok {ok}"
-    unless ok do
-      set saved
-      if Lean.Option.get (← getOptions) specimen.reportTotal then
-        logInfo m!"{key.inductiveName}{key.outputIndices}: no total worker (deriving one failed)"
-
 /-- Compile each SCC component's specs into `(def, instance)` command pairs.
 
     Builds one consistent name mapping per component (`compMeta`) and reuses it as the
@@ -2914,7 +2854,7 @@ partial def ensureTotalDeps (comp : Array (SpecKey × Name × InductiveSchedule)
     time split so the two halves of the `codegen+pp` phase can be sized independently. -/
 def compileSpecComponents (components : List (List SpecKey))
     (finalMemo : Std.HashMap SpecKey MemoEntry)
-    (constraintMap : Std.HashMap SpecKey (Array Name) := {})
+    (constraintMap : Std.HashMap SpecKey ParamConstraints := {})
     (buildCodeMap : Bool := true)
     : CommandElabM (Array (Array (SpecKey × Name) × Array (TSyntax `command) × Array (TSyntax `command))
                     × Std.HashMap SpecKey (String × String)) := do
@@ -2927,8 +2867,6 @@ def compileSpecComponents (components : List (List SpecKey))
   let mut compiledComponents : Array (Array (SpecKey × Name) × Array (TSyntax `command) × Array (TSyntax `command)) := #[]
   let mut compiledCodeMap : Std.HashMap SpecKey (String × String) := {}
   let parallel := Lean.Option.get (← getOptions) specimen.parallelCodegen
-  -- the modes tried for total workers on demand (`specimen.emitTotal`)
-  let totalSeen ← IO.mkRef ({} : Std.HashSet SpecKey)
   -- (debugging: each checker or enumerator mode the score finds unbounded, and its score)
   if Lean.Option.get (← getOptions) specimen.emitTotal && (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
     let bundle ← liftTermElabM Scoring.getActiveScorerBundle
@@ -2980,16 +2918,6 @@ def compileSpecComponents (components : List (List SpecKey))
       compMeta.toList.map (fun (k, gn) => (k.inductiveName, k.outputIndices, gn, k.deriveSort))
     let mut defCmds : Array (TSyntax `command) := #[]
     let mut instCmds : Array (TSyntax `command) := #[]
-    -- The total workers its total workers, generators' premises and floors use (`specimen.emitTotal`),
-    -- first: a floor reads which premises have them.
-    if Lean.Option.get (← getOptions) specimen.emitTotal then
-      let comp := compMeta.filterMap fun (key, gn) => match finalMemo[key]? with
-        | some (.done s) => some (key, gn, s)
-        | _ => none
-      let tE0 ← IO.monoMsNow
-      ensureTotalDeps comp totalSeen finalMemo
-      if reportTimers then
-        timerLog s!"  etd top {comp.toList.map fun (k, _, _) => s!"{k.inductiveName.getString!}{k.outputIndices}"}: {(← IO.monoMsNow) - tE0} ms"
     -- The component's floor functions first (`specimen.deriveFloors`): its workers' splits call them.
     if Lean.Option.get (← getOptions) specimen.deriveFloors && Lean.Option.get (← getOptions) specimen.sizeSplit
         && Lean.Option.get (← getOptions) specimen.emitBasalt then
@@ -3096,6 +3024,11 @@ def compileSpecComponents (components : List (List SpecKey))
             compiledCodeMap := compiledCodeMap.insert key (defStr, instStr)
         catch e =>
           logWarning m!"Failed to compile {key.inductiveName}{key.outputIndices}{repr key.deriveSort}: {e.toMessageData}"
+      | some (.failed msg) =>
+        -- A mode a schedule uses, or one asked for, that could not be derived (e.g. a rule with no
+        -- schedule): its callers would lack that rule, silently
+        if ← isInductive key.inductiveName then
+          logError m!"No schedule found for {key.inductiveName}{key.outputIndices} {repr key.deriveSort}: {msg}"
       | _ =>
         -- A non-inductive head (`LE.le`, `Not`, …) never has a schedule: the emitted code calls its
         -- `DecOpt` instance, which the existence check cannot always see with the arguments left open,
@@ -3581,7 +3514,7 @@ def elabDeriveMutual : CommandElab := fun stx => do
           for (k, e) in finalMemo.toList do
             unless names.contains k.inductiveName.getString! do continue
             let st := match e with
-              | .done s => s!"done{if s.alreadyExists then " (exists)" else ""} finite={((Specimen.finiteness.stored s).map (fun (v : Specimen.SearchFinite) => v.finite))}"
+              | .done s => s!"done{if s.alreadyExists then " (exists)" else ""} finite={((Specimen.finiteness.stored s).map (fun (v : Specimen.SearchFinite) => v.finite))} invents={s.inventsOutput} inventing={(s.baseSchedules ++ s.recSchedules).filterMap fun (c, sc) => if schedulesInventOutput finalMemo [(c, sc)] then some c.getString! else none}"
               | .failed m => s!"failed {m.take 60}"
               | .inProgress => "in progress"
             IO.eprintln s!"=== PROBE {k.inductiveName.getString!}{k.outputIndices} {repr k.deriveSort}: {st} used={usedKeys.contains k}"
@@ -3631,7 +3564,10 @@ def elabDeriveMutual : CommandElab := fun stx => do
         let constraintMap ← liftTermElabM <| propagateConstraints components finalMemo
         -- Compute type param indices per spec and detect instance-param constraints (for display)
         let mut typeParamIdxMap : Std.HashMap SpecKey (Array Nat) := {}
-        let mut displayConstraintMap := constraintMap
+        let classesOf (cs : ParamConstraints) : Array Name :=
+          cs.foldl (fun acc (c, _) => if acc.contains c then acc else acc.push c) #[]
+        let mut displayConstraintMap : Std.HashMap SpecKey (Array Name) :=
+          constraintMap.fold (fun m k cs => m.insert k (classesOf cs)) {}
         for (key, _) in constraintMap.toList do
           let (idxs, extraCs) ← liftTermElabM do
             try
@@ -3666,6 +3602,7 @@ def elabDeriveMutual : CommandElab := fun stx => do
             (if Lean.Option.get (← getOptions) specimen.emitBasalt then [Name.mkStr2 "Basalt" "ArbitrarySized"]
              else []))
         for (key, cs) in constraintMap.toList do
+          let cs := classesOf cs
           if cs.isEmpty then continue
           let numArgs ← liftTermElabM do
             try pure ((← getComponentsOfArrowType (← getConstInfoInduct key.inductiveName).type).size - 1)

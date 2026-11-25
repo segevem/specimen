@@ -5,6 +5,7 @@ import Specimen.TotalFor
 import Specimen.SizeChange
 import Specimen.ModeProperty
 import Specimen.TotalTactic
+import Specimen.Scoring
 import Lean.Elab.Command
 
 /-!
@@ -32,7 +33,7 @@ checks it, so the cost is predictable.
 The laws are proved by recursive theorems rather than by the workers' functional induction: Lean's
 `mutual_induct` for a structural block whose calls sit under a `match` in a non-tail position had
 free variables (lean4#16567). Each direction is a fixed script read off the tree, the same for both
-sorts but for the rule of each operation (`Bool.or_eq_true_iff`, `Total.holds_orElse`, …): (→) splits
+sorts but for the rule of each operation (`Bool.or_eq_true_iff`, `Total.holds_orElseW`, …): (→) splits
 the disjunct's matches and checks, the impossible branches by `specimen_absurd`, and applies the
 constructor; (←) takes the constructor's disjunct and discharges its steps by its premises.
 
@@ -97,6 +98,8 @@ structure Member where
   rules : List Rule
   /-- An enumerator's outputs' universe (`Type l`), its program's monad's. -/
   outLevel : Level := levelZero
+  /-- Each rule's weight in an enumerator's program (`ruleWeights`), in `rules`' order. -/
+  weights : Array Nat := #[]
   deriving Inhabited
 
 /-- Why `step` keeps its worker fuelled, if it does. `block` is the workers that may get total ones,
@@ -405,25 +408,37 @@ def ruleBody (env : Environment) (enum : Bool) (dv : List Name) (steps : List Sc
       | _ => throwError "DeriveTotal: unsupported step"
   return body
 
+/-- A tree's weight: its rules', summed (`Member.weights`). -/
+partial def treeWeight (ws : Array Nat) : Tree → Nat
+  | .leaf i _ _ => ws.getD i 1
+  | .node _ _ arms _ => arms.foldl (fun acc (_, ts) => acc + ts.foldl (fun a t => a + treeWeight ws t) 0) 0
+
 mutual
-partial def treesBody (env : Environment) (enum : Bool) (dv : List Name) (ts : List Tree) : TermElabM Term := do
+partial def treesBody (env : Environment) (enum : Bool) (dv : List Name) (ts : List Tree)
+    (ws : Array Nat := #[]) : TermElabM Term := do
   -- (a balanced disjunction: a rule's disjunct is `log n` deep, for the laws' scripts; an
-  -- enumerator's, `orElse`)
+  -- enumerator's, `orElseW`, each side weighted by its rules': each rule picked in proportion to its
+  -- weight)
   match ts with
   | [] => if enum then `(Specimen.Fail.fail) else `(false)
-  | [t] => do `(($(← treeBody env enum dv t)))
+  | [t] => do `(($(← treeBody env enum dv ws t)))
   | _ =>
     let mid := ts.length / 2
-    let l ← treesBody env enum dv (ts.take mid)
-    let r ← treesBody env enum dv (ts.drop mid)
-    if enum then `(Specimen.Total.orElse ($l) ($r)) else `(($l) || ($r))
+    let l ← treesBody env enum dv (ts.take mid) ws
+    let r ← treesBody env enum dv (ts.drop mid) ws
+    if enum then
+      let wl := Syntax.mkNumLit (toString ((ts.take mid).foldl (fun a t => a + treeWeight ws t) 0))
+      let wr := Syntax.mkNumLit (toString ((ts.drop mid).foldl (fun a t => a + treeWeight ws t) 0))
+      `(Specimen.Total.orElseW $wl $wr ($l) ($r))
+    else `(($l) || ($r))
 
-partial def treeBody (env : Environment) (enum : Bool) (dv : List Name) : Tree → TermElabM Term
+partial def treeBody (env : Environment) (enum : Bool) (dv : List Name) (ws : Array Nat := #[]) :
+    Tree → TermElabM Term
   | .leaf _ st os => ruleBody env enum dv st os
   | .node e s arms wildcard => do
     let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
     for (p, ts) in arms do
-      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(← compilePattern e p) => $(← treesBody env enum dv ts)))
+      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(← compilePattern e p) => $(← treesBody env enum dv ts ws)))
     if wildcard then
       let fail : Term ← if enum then `(Specimen.Fail.fail) else `(false)
       alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | _ => $fail))
@@ -613,11 +628,11 @@ def bwdScript (arity : Name → Nat) (enum : Bool) (dv : List Name) (steps : Lis
 /-- The `i`th of `n` left-nested disjuncts (`((d₀ ∨ d₁) ∨ d₂) …`), as a term with a hole. -/
 partial def disjPath (enum : Bool) (i n : Nat) : TermElabM Term := do
   -- (the `i`th of `n` in `treesBody`'s balanced disjunction; by `Bool.or_eq_true_iff`, not `simp`;
-  -- an enumerator's, by `holds_orElse`)
+  -- an enumerator's, by `holds_orElseW`)
   if n ≤ 1 then `(?_)
   else
     let mid := n / 2
-    let or : Term ← if enum then `(Specimen.Total.holds_orElse.mpr) else `(Bool.or_eq_true_iff.mpr)
+    let or : Term ← if enum then `(Specimen.Total.holds_orElseW.mpr) else `(Bool.or_eq_true_iff.mpr)
     if i < mid then `($or (Or.inl $(← disjPath enum i mid)))
     else `($or (Or.inr $(← disjPath enum (i - mid) (n - mid))))
 
@@ -634,7 +649,7 @@ partial def fwdTrees (arity : Name → Nat) (enum : Bool) (dv : List Name) (ctor
     let mid := ts.length / 2
     let l ← fwdTrees arity enum dv ctors (ts.take mid) sm
     let r ← fwdTrees arity enum dv ctors (ts.drop mid) sm
-    let or : Term ← if enum then `(Specimen.Total.holds_orElse.mp) else `(Bool.or_eq_true_iff.mp)
+    let or : Term ← if enum then `(Specimen.Total.holds_orElseW.mp) else `(Bool.or_eq_true_iff.mp)
     `(tactic| (replace h := $or h; rcases h with h | h
                next => $l:tactic
                next => $r:tactic))
@@ -859,7 +874,7 @@ def blockCmds (env : Environment) (ms : Array Member) (cert : SizeChange.Cert)
           for (_, lem) in sums r do
             unless sizeLemmas.contains lem do sizeLemmas := sizeLemmas ++ [lem]
     let trees := build env items
-    let body ← treesBody env m.enum dv trees
+    let body ← treesBody env m.enum dv trees m.weights
     let rel := mkIdent m.key.inductiveName
     let eqDef := mkIdent (totalName m.worker m.enum ++ `eq_def)
     let fwd ← fwdTrees arity m.enum dv ctors trees
@@ -1249,33 +1264,6 @@ def mprByRec (rd : Array RecMpr) (base : Name) : TermElabM Bool := do
             addDecl (.thmDecl { name := m.mpr, levelParams := ii.levelParams, type := ty, value })
     return true
 
-/-- A `Decidable` instance for relation `rel` from a hand-written `DecOpt` complete and
-    refutation-complete at every size (`decidableOfDecOptAll`), if it has those laws and no
-    `Decidable` instance. -/
-def decOptDecidableCmd (rel : Name) : TermElabM (Option (TSyntax `command)) := do
-  let ii ← getConstInfoInduct rel
-  forallTelescopeReducing ii.type fun xs _ => do
-    let p := mkAppN (.const rel (ii.levelParams.map Level.param)) xs
-    if (← synthInstance? (mkApp (mkConst ``Decidable) p)).isSome then return none
-    let some _ ← (do
-        let _ ← synthInstance (← mkAppOptM `Specimen.Correctness.DecOptCompleteAll #[some p, none])
-        let _ ← synthInstance (← mkAppOptM `Specimen.Correctness.DecOptRefuteCompleteAll #[some p, none])
-        pure (some ())) <|> pure none | return none
-    let names := (List.range xs.size).toArray.map fun i => Name.mkSimple s!"a{i}"
-    let mut lctx ← getLCtx
-    for (x, n) in xs.zip names do lctx := lctx.setUserName x.fvarId! n
-    withLCtx lctx (← getLocalInstances) do
-      let mut bs : Array (TSyntax ``Lean.Parser.Term.bracketedBinder) := #[]
-      for (x, n) in xs.zip names do
-        let ty ← PrettyPrinter.delab (← inferType x)
-        if (← isClass? (← inferType x)).isSome then
-          bs := bs.push (← `(Lean.Parser.Term.bracketedBinderF| [$(mkIdent n) : $ty]))
-        else bs := bs.push (← `(Lean.Parser.Term.bracketedBinderF| {$(mkIdent n) : $ty}))
-      let call ← `(@$(mkIdent rel) $(names.map (mkIdent ·))*)
-      -- (by name: `Specimen.Correctness` is not imported here)
-      let dec := mkIdent `Specimen.Correctness.decidableOfDecOptAll
-      return some (← `(command| instance $bs:bracketedBinder* : Decidable $call := $dec _))
-
 partial def namedTelescope {α} (ty : Expr) (names : List Name) (k : Array Expr → TermElabM α)
     (acc : Array Expr := #[]) : TermElabM α := do
   match ← whnf ty with
@@ -1353,6 +1341,33 @@ partial def allValuesCmds (n : Name) (seen : List Name := []) :
     ⟨$all, fun x => by cases x <;> simp [Specimen.AllValues.complete]⟩))
   return cmds
 
+/-- Each rule's weight in an enumerator's total program: its generator's weight function and
+    `specimen.weightModifier`, a recursive rule's at size `specimen.totalWeightSize` (a total program has
+    no size of its own) and a base rule's at `0`, as the generator weighs them; at least `1`, so that
+    no rule is out of reach. -/
+def ruleWeights (key : SpecKey) (indSched : InductiveSchedule) (rules : List Rule) : TermElabM (Array Nat) := do
+  let size := specimen.totalWeightSize.get (← getOptions)
+  let wf ← Scoring.getActiveWeightFn
+  let md ← Scoring.getActiveWeightModifier
+  let bundle ← Scoring.getActiveScorerBundle
+  let isRecStep : ScheduleStep → Bool := fun
+    | .Check (.Rec ..) _ | .Check (.MutRec ..) _ | .SuchThat _ (.Rec ..) _ | .SuchThat _ (.MutRec ..) _ => true
+    | _ => false
+  let recs := rules.map fun r => r.steps.any isRecStep
+  let numRec := (recs.filter id).length
+  let numBase := rules.length - numRec
+  return (rules.zip recs).toArray.map fun (r, isRec) =>
+    let badness := match indSched.ctorStats.find? (·.1 == r.ctor) with
+      | some (_, _, _, sc) => Scoring.scaleBadness (bundle.scoreBadness sc)
+      | none => 0
+    let sz := if isRec then size else 0
+    let nrc := Schedules.countSizeConsumingCalls key.inductiveName r.steps
+    let base := wf.fn r.ctor key.outputIndices .Generator badness isRec sz numBase numRec nrc
+    let w := match md with
+      | some e => e.fn base r.ctor key.outputIndices .Generator badness isRec sz numBase numRec nrc
+      | none => base
+    max 1 w
+
 /-- Derive the total workers of a component's checkers and enumerators that can have them
     (`specimen.emitTotal`). `comp` is the component, each key with its worker's name and schedule;
     `siblings` its call rewriting, as the fuelled workers' code uses it. -/
@@ -1389,7 +1404,8 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
     match ← liftTermElabM (modeBinders key indSched.argNames) with
     | .error why => say m!"{key.inductiveName}{key.outputIndices}: no total {what} ({why})"
     | .ok (args, inputs, outputs, binders, recInputs, types, outLevel) =>
-      ms := ms.push { key, worker := w, enum, args, inputs, outputs, binders, recInputs, types, rules, outLevel }
+      let weights ← if enum then liftTermElabM (ruleWeights key indSched rules) else pure #[]
+      ms := ms.push { key, worker := w, enum, args, inputs, outputs, binders, recInputs, types, rules, outLevel, weights }
   -- the finite types values are drawn from, with their `AllValues` instances derived
   let mut finite : List Name := []
   for m in ms do

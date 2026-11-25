@@ -1707,7 +1707,9 @@ where budgetAwareStepScorer₀ : StepScorer BudgetAwareScore := fun key memo inp
       | .NonRec (indName, _) =>
         let enumKey : SpecKey := { inductiveName := indName, outputIndices := outputIdxs, deriveSort := .Enumerator }
         match memo[enumKey]? with
-        | some (.done s) => (Score.unwrap BudgetAwareScore s.score).fabrication
+        -- (whether the producer invents the value asked of it: `InductiveSchedule.inventsOutput`; another
+        -- mode of the same relation is recursion, as `.Rec` is)
+        | some (.done s) => if s.inventsOutput && indName != key.inductiveName then 1 else 0
         | _ => 0
     let fabrication := if isChecker then producingFab else 0
     return { density := depDensity, fabrication := fabrication, locality := classifyLocality key src, varDeps := varDeps }
@@ -1721,7 +1723,11 @@ def budgetAwareLeafAggregator : LeafAggregator BudgetAwareScore := fun ctors =>
   | _ => Scorable.bestOf (ctors.map Prod.snd)
 
 def budgetAwareInductiveAggregator : InductiveAggregator BudgetAwareScore := fun leafScores =>
-  leafScores.foldl Scorable.combine Scorable.empty
+  let s := leafScores.foldl Scorable.combine Scorable.empty
+  -- `fabrication` across the leaves as `density` is, the worst leaf's: what a caller reads of a mode
+  -- is whether producing from it is a generate-and-test, and a sum over a big mode's rules would
+  -- outweigh a producer that fabricates the very value asked of it
+  { s with fabrication := leafScores.foldl (fun m l => max m l.fabrication) 0 }
 
 /-- Cache of finite-pinned argument positions per relation, keyed by name only. Process-wide
     and not invalidated on environment change, so editing a relation's constructors within

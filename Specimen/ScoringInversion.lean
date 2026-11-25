@@ -151,7 +151,13 @@ where inversionAwareStepScorer₀ : StepScorer InversionAwareScore := fun key me
       | .NonRec (indName, _) =>
         let enumKey : SpecKey := { inductiveName := indName, outputIndices := outputIdxs,
                                    deriveSort := .Enumerator }
-        pure ((← depBase memo enumKey).map (·.fabrication) |>.getD 0)
+        -- a generate-and-test when the producer invents the value asked of it, not when it only
+        -- searches internally (`InductiveSchedule.inventsOutput`)
+        -- (another mode of the same relation, derived with this one: recursion, as `.Rec` is, its
+        -- invention judged at its own schedules, not charged to its callers)
+        let _ ← depBase memo enumKey
+        if indName == key.inductiveName then pure 0 else
+        pure (match memo[enumKey]? with | some (.done d) => if d.inventsOutput then 1 else 0 | _ => 0)
     return { base := { density := depDensity, fabrication := if isChecker then producingFab else 0,
                        locality := localityOf key src, varDeps := varDeps } }
 
@@ -232,7 +238,11 @@ initialize do
     (fun ctors => match ctors with
       | [] => Scorable.uncoveredPenalty
       | _ => Scorable.bestOf (ctors.map Prod.snd))
-    (fun leaves => leaves.foldl Scorable.combine Scorable.empty)
+    (fun leaves =>
+      let s := leaves.foldl Scorable.combine Scorable.empty
+      -- `fabrication` across the leaves as `density` is, the worst leaf's (see
+      -- `budgetAwareInductiveAggregator`)
+      { s with base := { s.base with fabrication := leaves.foldl (fun m l => max m l.base.fabrication) 0 } })
   registerScoringBundle { base with wholeScheduleScorer := some inversionAwareWholeScheduleScorer,
                                     incrementalScorer := some inversionAwareIncremental,
                                     pruneStrategy := .noPruning }

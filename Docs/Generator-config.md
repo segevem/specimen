@@ -222,6 +222,29 @@ While this approach is not bad, it has several issues:
 
 Note that the use of size to ensure termination (as a kind of "fuel") is not strictly necessary. Basalt's `partial_fixpoint` eliminates the need for fuel; see `Docs/Specimen-Basalt-port.md` for more about this. Thus we should really be thinking of sizing with respect to effectiveness.
 
+### Total programs: weights without a size
+
+Under `specimen.emitTotal`, a checker or enumerator with a termination argument is derived as a *total*
+program (`Specimen.TotalFor`): no fuel and no size. Under `specimen.preferTotal` (the default) callers
+use it in place of the fuelled worker. Its rules are still chosen by a weighted `backtrack`, so that the
+generator that calls it keeps its distribution. But the weight function and `specimen.weightModifier`
+are functions of a size, and a total program has none. For now each rule is weighted at a fixed size,
+`specimen.totalWeightSize` (default 10): recursive rules at that size, base rules at 0. Every weight is
+clamped to at least 1, so no rule is unreachable, and `run_holds` is exact whatever the weights.
+
+**Deferred: a size hint.** `TotalFor.run` would take `hint : Nat`, the calling generator's size, and
+use it only for weights, never to gate or truncate. The hint would drop by one on recursive calls
+(saturating at 0), and each weight would be `max 1 (modifier base … hint …)`. This restores the
+user's size lever on term-size probability without weakening totality: size 0 still never fails. In
+scope:
+
+- the class and its helpers (`any`/`all`/`nonempty`/`runD` pass 0);
+- the callers (a sized caller passes its size; adapters, the floors' `nonempty`);
+- the derived programs (a hint parameter, `hint - 1` on recursion, weights computed at run time);
+- their laws: one more binder and argument, and a strong-induction motive over the hint.
+
+The size-change analysis is unaffected: the hint is not an input of the relation.
+
 ### Controlling the distribution
 
 The size parameter is capturing one aspect of the *distribution* of values that a generator produces. 

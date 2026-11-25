@@ -562,6 +562,10 @@ structure InductiveSchedule where
   score : Score
   /-- True if this spec already has an instance in the environment (no need to compile) -/
   alreadyExists : Bool := false
+  /-- Some rule's output is invented rather than derived from the inputs: drawn unconstrained, or
+      produced by a mode that invents its own. A checker's or enumerator's search of this mode is then
+      a generate-and-test (`fabrication`). -/
+  inventsOutput : Bool := false
   /-- Time taken to derive the full spec (in microseconds, includes dep derivation) -/
   derivationTimeUs : Nat := 0
   /-- Per-constructor stats: (name, time in μs, schedules considered, score) -/

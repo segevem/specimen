@@ -57,6 +57,12 @@ variable {G : Type u → Type v} [Monad G] [Fail G] [Backtrack G] {α : Type u}
 /-- Either branch: a rule's alternatives. -/
 def orElse (a b : G α) : G α := Backtrack.backtrack [(1, fun _ => a), (1, fun _ => b)]
 
+/-- Either branch, weighted: each picked in proportion to its weight, which is at least `1` (a branch of
+    weight `0` would be unreachable, and the program's law not exact). A total program's rules, weighted
+    as its generator weighs them (`specimen.totalWeightSize`). -/
+def orElseW (wl wr : Nat) (a b : G α) : G α :=
+  Backtrack.backtrack [(max 1 wl, fun _ => a), (max 1 wr, fun _ => b)]
+
 /-- `k` if the check `b` holds. -/
 def guard (b : Bool) (k : G α) : G α := match b with
   | true => k
@@ -68,6 +74,14 @@ theorem holds_orElse {a b : G α} {Q : α → Prop} : Holds (orElse a b) Q ↔ H
   simp only [orElse, LawfulHolds.holds_backtrack, List.mem_cons, List.not_mem_nil, or_false]
   exact ⟨fun ⟨_, hb, _, h⟩ => by rcases hb with rfl | rfl <;> simp_all,
     fun h => h.elim (fun h => ⟨_, .inl rfl, Nat.one_pos, h⟩) (fun h => ⟨_, .inr rfl, Nat.one_pos, h⟩)⟩
+
+theorem holds_orElseW {wl wr : Nat} {a b : G α} {Q : α → Prop} :
+    Holds (orElseW wl wr a b) Q ↔ Holds a Q ∨ Holds b Q := by
+  simp only [orElseW, LawfulHolds.holds_backtrack, List.mem_cons, List.not_mem_nil, or_false]
+  have hl : 0 < max 1 wl := Nat.lt_of_lt_of_le Nat.one_pos (Nat.le_max_left _ _)
+  have hr : 0 < max 1 wr := Nat.lt_of_lt_of_le Nat.one_pos (Nat.le_max_left _ _)
+  exact ⟨fun ⟨_, hb, _, h⟩ => by rcases hb with rfl | rfl <;> simp_all,
+    fun h => h.elim (fun h => ⟨_, .inl rfl, hl, h⟩) (fun h => ⟨_, .inr rfl, hr, h⟩)⟩
 
 theorem holds_guard {b : Bool} {k : G α} {Q : α → Prop} : Holds (guard b k) Q ↔ b = true ∧ Holds k Q := by
   cases b
@@ -193,6 +207,12 @@ end TotalFor
 instance {α : Type u} {P : α → Prop} [TotalFor α P] : Decidable (∃ x, P x) :=
   decidable_of_iff (TotalFor.any (P := P) (fun _ => true) = true) (by rw [TotalFor.any_iff]; simp)
 
+/-- Whether a value satisfies `P`, by its total producer: whether its search finds the value. (For a
+    search a total program decides again, `TotalFor.anyD`: no checker of the relation of its own.) -/
+instance (priority := low) TotalFor.decidablePred {α : Type u} {P : α → Prop} [TotalFor α P] [DecidableEq α] :
+    DecidablePred P := fun x =>
+  decidable_of_iff (TotalFor.any (P := P) (fun y => decide (y = x)) = true) (by rw [TotalFor.any_iff]; simp)
+
 /-! ## Total producers given here -/
 
 /-- Every value of a finite type, listed. -/
@@ -212,6 +232,44 @@ instance {α : Type u} [AllValues α] : TotalFor α (fun _ => True) where
       exact ⟨_, ⟨x, AllValues.complete x, rfl⟩, Nat.one_pos, LawfulHolds.holds_pure.mpr h⟩
 
 instance : AllValues Bool := ⟨[false, true], fun b => by cases b <;> simp⟩
+
+/-- **A total producer from candidates**: the values of `l` that satisfy `P`, each with weight 1 (one
+    `backtrack`: each solution as likely as another), given that every value satisfying `P` is in `l`.
+    For a hand-written relation whose values are found in its inputs (a map's entries, a list's
+    elements): `l` those, `h` by `candidates`. -/
+def TotalFor.ofCandidates {α : Type u} {P : α → Prop} [DecidablePred P] (l : List α)
+    (h : ∀ x, P x → x ∈ l) : TotalFor α P where
+  run := Backtrack.backtrack (l.map fun x => (1, fun _ => if P x then pure x else Fail.fail))
+  run_holds Q := by
+    simp only [LawfulHolds.holds_backtrack, List.mem_map]
+    constructor
+    · rintro ⟨_, ⟨x, _, rfl⟩, _, hb⟩
+      by_cases hp : P x
+      · simp only [hp, ite_true] at hb
+        exact ⟨x, hp, LawfulHolds.holds_pure.mp hb⟩
+      · simp only [hp, ite_false] at hb
+        exact absurd hb LawfulHolds.holds_fail
+    · rintro ⟨x, hp, hq⟩
+      refine ⟨_, ⟨x, h x hp, rfl⟩, Nat.one_pos, ?_⟩
+      simp only [hp, ite_true]
+      exact LawfulHolds.holds_pure.mpr hq
+
+/-- That every value satisfying a relation is among the candidates (`TotalFor.ofCandidates`): by the
+    relation's derivation, each rule's value one of the input's. -/
+macro "candidates" : tactic => `(tactic| (
+  intro x h
+  -- (a tuple of outputs taken apart first: the relation's indices its components, which `induction`
+  -- generalizes)
+  first
+    | (rcases x with ⟨_, _, _⟩
+       dsimp only at h
+       first | (induction h <;> simp_all; done) | (cases h <;> simp_all; done))
+    | (rcases x with ⟨_, _⟩
+       dsimp only at h
+       first | (induction h <;> simp_all; done) | (cases h <;> simp_all; done))
+    | (induction h <;> simp_all; done)
+    | (cases h <;> simp_all; done)
+    | (simp_all; done)))
 
 /-- An equation's one solution: `x = e` searched for `x`. -/
 instance {α : Type u} (e : α) : TotalFor α (fun x => x = e) where
