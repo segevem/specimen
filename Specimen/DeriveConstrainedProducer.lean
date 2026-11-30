@@ -2311,10 +2311,6 @@ partial def deriveBestInductiveSchedule (key : SpecKey)
           match resultOption with
           | some result =>
             let (scheduleSteps, scheduleSort) := result.schedule
-            -- (debugging: `SPECIMEN_SCHEDDBG=<constructor suffix>`, each chosen schedule of it and its score)
-            if let some c := (← IO.getEnv "SPECIMEN_SCHEDDBG") then
-              if ctorName.toString.endsWith c then
-                IO.eprintln s!"SCHEDDBG {key.inductiveName}{key.outputIndices} {repr key.deriveSort} {ctorName}: {((repr result.score).pretty 400).replace "\n" " "}\n  {scheduleSteps.map fun st => ((repr st).pretty 400).replace "\n" " "}"
             ctorStats := ctorStats ++ [(ctorName, ctorElapsed, result.schedulesConsidered, result.score)]
             let rewrittenSteps := scheduleRewriter scheduleSteps
             let schedule := (rewrittenSteps, scheduleSort)

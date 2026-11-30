@@ -183,6 +183,57 @@ elab "floor_close_core" : tactic => withMainContext do
       List.map_cons, List.map_nil, List.sum_append, List.sum_cons, List.sum_nil, List.nil_append,
       List.singleton_append, Nat.add_zero, Nat.zero_add] at $(mkIdent `hps):ident))
     if ← closes "floor_close.omega" (← `(tactic| omega)) then return
+    -- A rule the floor leaves out (a call on an input not smaller, `DeriveFloors.floorCmd`): its
+    -- certificate, the floor at most its cost, then `omega` over the calls' floors.
+    let env ← getEnv
+    let mut i := 0
+    while env.contains (fl ++ Name.mkSimple s!"cert_{i}") do
+      let cN := fl ++ Name.mkSimple s!"cert_{i}"
+      i := i + 1
+      let saved ← saveState
+      let ok ← withMainContext do
+        try
+          let g ← getMainGoal
+          let tgt ← whnfR (← instantiateMVars (← g.getType))
+          unless tgt.isAppOfArity ``LE.le 4 do return false
+          let (xs, _, cty) ← forallMetaTelescopeReducing (← inferType (← mkConstWithFreshMVarLevels cN))
+          let cty ← whnfR cty
+          -- its floor at the goal's inputs
+          unless ← isDefEq (cty.getArg! 2) (tgt.getArg! 2) do return false
+          -- the rest of its variables (an input the rule's call drew, say) from the calls' floors the
+          -- branch's hypotheses bound
+          let rhs ← instantiateMVars (cty.getArg! 3)
+          let apps : Array Expr := Id.run do
+            let mut out := #[]
+            let mut todo : List Expr := [rhs]
+            while !todo.isEmpty do
+              let e := todo.head!
+              todo := todo.tail!
+              if e.isAppOf fl then out := out.push e
+              match e with
+              | .app f a => todo := f :: a :: todo
+              | .mdata _ b => todo := b :: todo
+              | _ => pure ()
+            return out
+          for app in apps do
+            if !(← instantiateMVars app).hasMVar then continue
+            for d in ← getLCtx do
+              if d.isImplementationDetail then continue
+              let t ← instantiateMVars d.type
+              if t.isAppOfArity ``LE.le 4 && (t.getArg! 2).isAppOf fl then
+                let s ← saveState
+                unless ← isDefEq app (t.getArg! 2) do s.restore
+                if !(← instantiateMVars app).hasMVar then break
+          let pf ← instantiateMVars (mkAppN (← mkConstWithFreshMVarLevels cN) xs)
+          if pf.hasMVar then return false
+          let rest ← mkFreshExprMVar (← mkAppM ``LE.le #[cty.getArg! 3, tgt.getArg! 3])
+          g.assign (← mkAppM ``Nat.le_trans #[pf, rest])
+          replaceMainGoal [rest.mvarId!]
+          evalTactic (← `(tactic| omega))
+          return (← getUnsolvedGoals).isEmpty
+        catch _ => return false
+      if ok then return
+      saved.restore
     -- A guard the branch passed (`decide (x = c) = true`), as the equation it decided, substituted:
     -- the floor's guard on it then reduces.
     evalTactic (← `(tactic| try simp only [decide_eq_true_eq, decide_eq_false_iff_not,

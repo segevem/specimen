@@ -2,6 +2,7 @@ import Specimen.MExp
 import Specimen.Schedules
 import Specimen.Debug
 import Specimen.ModeProperty
+import Specimen.FloorCert
 
 /-!
 # Deriving a relation's floors
@@ -86,6 +87,20 @@ def readLeads (guards : Bool) (inputs : List Name) (steps : List ScheduleStep) (
     | _ => break
   return (ls, bound, smaller)
 
+/-- A pattern, as the term it matches. -/
+partial def patToCE : Pattern → ConstructorExpr
+  | .UnknownPattern u => .Unknown u
+  | .CtorPattern c ps => .Ctor c (ps.map patToCE)
+  | .LitPattern l => .Lit l
+
+/-- `e` with the variable `x` replaced by `t`. -/
+partial def substCE (x : Name) (t : ConstructorExpr) : ConstructorExpr → ConstructorExpr
+  | .Unknown u => if u == x then t else .Unknown u
+  | .Ctor c as => .Ctor c (as.map (substCE x t))
+  | .FuncApp f as => .FuncApp f (as.map (substCE x t))
+  | .TyCtor f as => .TyCtor f (as.map (substCE x t))
+  | e => e
+
 /-- The recursive calls of a rule: their arguments, at the floor's inputs. -/
 def recCalls (steps : List ScheduleStep) : List (List ConstructorExpr) :=
   steps.filterMap fun
@@ -125,7 +140,8 @@ def relevantInputs (inputs : List Name) (rules : List (List ScheduleStep)) (know
 /-- The floor's definition, refined (`refined`: guards and relevance) or plain. -/
 def floorCmd (indSched : InductiveSchedule) (w : Name) (inputs : List Name)
     (allBinders : Array (TSyntax `Lean.Parser.Term.bracketedBinder)) (refined : Bool)
-    (wf : Bool := false) (siblings : List SpecKey := []) : TermElabM (Array (TSyntax `command)) := do
+    (wf : Bool := false) (siblings : List SpecKey := []) (certified : Bool := false) :
+    TermElabM (Array (TSyntax `command)) := do
   let key := indSched.key
   let floorId := mkIdent (w ++ `floor)
   let env ← getEnv
@@ -152,9 +168,26 @@ def floorCmd (indSched : InductiveSchedule) (w : Name) (inputs : List Name)
   let rel := (if refined then relevantInputs inputs rules known else List.range inputs.length).mergeSort
   let binders := rel.toArray.filterMap fun j => allBinders[j]?
   let mut costs : Array (TSyntax `term) := #[]
+  -- (`certified`) the rules left out, each as its conclusion's inputs and its cost with every call
+  let mut certs : Array (List ConstructorExpr × Nat × List (List ConstructorExpr)) := #[]
   for steps in rules do
     let (ls, bound, smaller) := readLeads refined inputs steps known
     let sized := countSizeConsumingCalls key.inductiveName steps
+    let callOk (args : List ConstructorExpr) : Bool :=
+      let relArgs := rel.filterMap fun j => args[j]?
+      relArgs.all (fun a => (ctorExprVars a).all bound.contains) &&
+        relArgs.any (fun a => (ctorExprVars a).any smaller.contains)
+    -- A rule with a call on an input not smaller than its own is left out, its bound certified
+    -- below: only rules whose leads are matches, whose conclusion is then a term in what they bind.
+    if certified && (recCalls steps).any (!callOk ·) && ls.all (fun | .mtch .. => true | _ => false) then
+      let mut concl : List ConstructorExpr := rel.map fun j => .Unknown (inputs.getD j `x)
+      let mut calls := (recCalls steps).map fun args => rel.map fun j => args.getD j (.Unknown inputs[j]!)
+      for l in ls do
+        if let .mtch _ x p := l then
+          concl := concl.map (substCE x (patToCE p))
+          calls := calls.map (·.map (substCE x (patToCE p)))
+      certs := certs.push (concl, (if sized > 0 then 1 else 0), calls)
+      continue
     let mut cost : TSyntax `term ← if sized > 0 then `(1) else `(0)
     for args in recCalls steps do
       -- Only a call on smaller inputs counts: its relevant arguments bound by the rule's inputs, one
@@ -217,7 +250,29 @@ def floorCmd (indSched : InductiveSchedule) (w : Name) (inputs : List Name)
       `(command| def $floorId:ident $binders:bracketedBinder* : Nat := $minFloor [$costs,*]
           termination_by $measure:term)
     else `(command| def $floorId:ident $binders:bracketedBinder* : Nat := $minFloor [$costs,*])
-  return #[defCmd, ← `(command| def $argsId:ident : List Nat := [$relStx,*])]
+  -- (`certified`) each rule left out, its bound on the floor: at its conclusion's inputs, the floor
+  -- is at most its cost, every call counted
+  let mut certCmds : Array (TSyntax `command) := #[]
+  let mut i := 0
+  for (concl, c, calls) in certs do
+    let toStx (a : ConstructorExpr) : TermElabM (TSyntax `term) := do
+      let (stx, _) ← (mexpToTSyntax (constructorExprToMExp .allExplicit a) .Generator).run #[]
+      pure stx
+    let lhs ← concl.toArray.mapM toStx
+    let mut rhs : TSyntax `term ← `($(Syntax.mkNumLit (toString c)))
+    for args in calls do
+      let as ← args.toArray.mapM toStx
+      rhs ← `($rhs + $floorId $as*)
+    let vars := ((concl ++ calls.flatten).flatMap ctorExprVars).eraseDups
+    let vs := vars.toArray.map mkIdent
+    let certId := mkIdent (w ++ `floor ++ Name.mkSimple s!"cert_{i}")
+    -- (in line, not as a task: a certificate that fails must fail the candidate, which is checked for
+    -- errors as soon as it is elaborated)
+    certCmds := certCmds.push (← `(command| set_option Elab.async false in
+      theorem $certId:ident : ∀ {$vs*}, $floorId $lhs* ≤ $rhs := by
+        intros; floor_cert $floorId:ident))
+    i := i + 1
+  return #[defCmd, ← `(command| def $argsId:ident : List Nat := [$relStx,*])] ++ certCmds
 
 /-- The floor function `w.floor` for the schedule `indSched`, with `w.floorArgs`, the input positions
 it takes, as candidates to try in turn (refined, then plain), or `none` where the relation has type
@@ -237,6 +292,9 @@ def floorCmds (indSched : InductiveSchedule) (w : Name) (siblings : List SpecKey
       let n := argNames[i]!
       inputs := inputs ++ [n]
       binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent n) : $(← PrettyPrinter.delab ty))))
+    -- (the rules with calls on inputs not smaller left out, each certified: `floor_cert`; tried first,
+    -- and only where some rule is left out)
+    let certified ← floorCmd indSched w inputs binders true (siblings := siblings) (certified := true)
     let refined ← floorCmd indSched w inputs binders true (siblings := siblings)
     let refinedWF ← floorCmd indSched w inputs binders true (wf := true) (siblings := siblings)
     let plain ← floorCmd indSched w inputs binders false
@@ -246,6 +304,7 @@ def floorCmds (indSched : InductiveSchedule) (w : Name) (siblings : List SpecKey
       `($(Syntax.mkNumLit (toString j)))
     let fallback := #[← `(command| def $floorId:ident $binders:bracketedBinder* : Nat := 0),
       ← `(command| def $argsId:ident : List Nat := [$all,*])]
-    return some (#[refined, refinedWF, plain], fallback)
+    let cands := if certified.size > 2 then #[certified, refined, refinedWF, plain] else #[refined, refinedWF, plain]
+    return some (cands, fallback)
 
 end Specimen.DeriveFloors
