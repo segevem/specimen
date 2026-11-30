@@ -649,8 +649,11 @@ def getScheduleForInductiveRelationConstructor
           | .lcons fstSchdM rest =>
           let (fstSchd, countSeen) ← fstSchdM
           let inputVarSet := Std.HashSet.ofList fixedVars
+          -- (scored without the totality term: this path derives no dependencies and no total
+          -- workers, so a dependency's finiteness is never known and would read as finite)
           let scoreSchedule := fun (steps : List ScheduleStep) => do
-            let stepScores ← steps.mapM fun step => bundle.stepScorer key depMemo inputVarSet step
+            let stepScores ← withOptions (·.setBool `specimen.emitTotal false) <|
+              steps.mapM fun step => bundle.stepScorer key depMemo inputVarSet step
             return bundle.scheduleScorer stepScores
           let mut countProcessed := 1
           let mut bestScore ← scoreSchedule fstSchd

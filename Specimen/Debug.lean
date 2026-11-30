@@ -148,7 +148,7 @@ register_option specimen.deriveFloors : Bool := {
     (`Specimen.DeriveTotal`): no fuel and no size, its termination checked by Lean. A checker's is
     `W.dec : inputs → Bool`, with `W.dec_iff` and a `Decidable` instance; an enumerator's, a program at
     any monad `W.run` (`Specimen.TotalFor`), with `W.run_holds` and a `TotalFor` instance. One it
-    cannot keeps only its fuelled worker. Off by default. -/
+    cannot keeps only its fuelled worker. On by default. -/
 register_option specimen.totalWeightSize : Nat := {
   defValue := 10
   descr := "the size a derived total program's rules are weighted at (its generator's weight function and \
@@ -156,20 +156,19 @@ register_option specimen.totalWeightSize : Nat := {
 }
 
 register_option specimen.emitTotal : Bool := {
-  defValue := false
+  defValue := true
   descr := "derive total checkers and enumerators (no fuel, no size) with their laws and Decidable/TotalFor instances, where a termination argument is found"
 }
 
 /-- When true (with `specimen.emitTotal` and `specimen.emitBasalt`), a derived generator draws a
     premise that has a total producer (`Specimen.TotalFor`, its value bounded by what is known) from
     it (its program run as the generator, `TotalFor.run`), not from the premise's sized generator: exact,
-    and taking no size. Off by default: it changes the generators' distributions. -/
+    and taking no size. On by default. -/
 register_option specimen.preferTotal : Bool := {
   defValue := true
   descr := "draw a generator's premises that have total producers from them (TotalFor.run), not from their sized generators"
 }
 
-/-- When true, `derive_mutual` reports, for each checker, whether it got a total worker, and why not. -/
 register_option specimen.matchTrees : Bool := {
   defValue := false
   descr := "join the derived checkers', enumerators' and generators' leading input matches into one `match` per input (the total workers' decision tree), the sort's combinator per arm, each size pool as today"
@@ -185,6 +184,7 @@ register_option specimen.totalByRecursor : Bool := {
   descr := "prove the total workers' (←) laws through the relations' recursor (one theorem per constructor) when the block's relations are one mutual group, not by structural recursion on the derivation"
 }
 
+/-- When true, `derive_mutual` reports, for each checker, whether it got a total worker, and why not. -/
 register_option specimen.reportTotal : Bool := {
   defValue := false
   descr := "report which checkers got total workers (specimen.emitTotal), and why the others did not"

@@ -562,8 +562,8 @@ def totalPremise (v : Name) (hyp : HypothesisExpr) : TermElabM Bool := do
   unless Lean.Option.get (← getOptions) specimen.preferTotal do return false
   unless Lean.Option.get (← getOptions) specimen.emitTotal do return false
   let some i := hyp.2.idxOf? (.Unknown v) | return false
-  -- (only where `v` is the argument itself, and nowhere else)
-  unless (hyp.2.filter (· == .Unknown v)).length == 1 do return false
+  -- (only where `v` is the argument itself, and nowhere else, not even inside another argument)
+  unless ((hyp.2.flatMap varsInConstructorExpr).filter (· == v)).length == 1 do return false
   Specimen.hasTotalInstanceAt { inductiveName := hyp.1, outputIndices := [i], deriveSort := .Enumerator } hyp.2
 
 /-- Under `specimen.preferTotal`, for a premise `hyp` searched for several of its arguments `vs`, if it
@@ -573,11 +573,11 @@ def totalPremiseMulti (vs : List (Name × Option ConstructorExpr)) (hyp : Hypoth
     TermElabM (Option (List (Name × Option ConstructorExpr) × ConstructorExpr × HypothesisExpr)) := do
   unless Lean.Option.get (← getOptions) specimen.preferTotal do return none
   unless Lean.Option.get (← getOptions) specimen.emitTotal do return none
-  -- (each variable an argument itself, once; each typed)
+  -- (each variable an argument itself, and nowhere else; each typed)
   let mut pos : List (Nat × Name × ConstructorExpr) := []
   for (v, ty?) in vs do
     let some i := hyp.2.idxOf? (.Unknown v) | return none
-    unless (hyp.2.filter (· == .Unknown v)).length == 1 do return none
+    unless ((hyp.2.flatMap varsInConstructorExpr).filter (· == v)).length == 1 do return none
     let some ty := ty? | return none
     pos := pos ++ [(i, v, ty)]
   pos := pos.mergeSort fun a b => a.1 ≤ b.1

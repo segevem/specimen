@@ -5,6 +5,9 @@ import Specimen
 import Specimen.Basalt
 import Specimen.Correctness.GenInterpSPMF
 
+-- (these proofs follow the fuelled generator's code, which a total producer would replace)
+set_option specimen.emitTotal false
+
 
 /-!
 # Conditional completeness of the derived STLC well-typed-term generator
