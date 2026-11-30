@@ -60,4 +60,16 @@ def isDerivedWorker (env : Environment) (w : Name) (sorts : List Schedules.Deriv
 def derivedWorkers (env : Environment) : Array (Name × WorkerInfo) :=
   (specimenWorkerExt.getState env).foldl (fun acc w i => acc.push (w, i)) #[]
 
+/-- The total workers a derivation emitted (`specimen.emitTotal`): `W.dec` for a checker, `W.run` for an
+enumerator or a generator's mode, recorded as a checker or an enumerator. Kept apart from the fuelled
+workers, which the proof tactics walk. -/
+initialize specimenTotalWorkerExt : SimplePersistentEnvExtension (Name × WorkerInfo) (NameMap WorkerInfo) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun m (w, i) => m.insert w i
+    addImportedFn := fun as => as.foldl (fun m a => a.foldl (fun m (w, i) => m.insert w i) m) {} }
+
+/-- Every total worker this module and its imports declare. -/
+def totalWorkers (env : Environment) : Array (Name × WorkerInfo) :=
+  (specimenTotalWorkerExt.getState env).foldl (fun acc w i => acc.push (w, i)) #[]
+
 end Specimen

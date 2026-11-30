@@ -7,6 +7,7 @@ import Specimen.ModeProperty
 import Specimen.TotalTactic
 import Specimen.Scoring
 import Lean.Elab.Command
+import Specimen.WorkerRegistry
 
 /-!
 # Total checkers and enumerators
@@ -1547,6 +1548,14 @@ def deriveTotals (comp : Array (SpecKey × Name × InductiveSchedule))
         if (← IO.getEnv "SPECIMEN_TOTAL_DUMP") == some "full" then
           for c in shown (← usedRec.get) do
             IO.eprintln (← liftCoreM <| PrettyPrinter.ppCommand c).pretty
+      for m in ms do
+        let t := totalName m.worker m.enum
+        let t := if env'.contains (ns ++ t) then ns ++ t else t
+        let w := if env'.contains (ns ++ m.worker) then ns ++ m.worker else m.worker
+        let visibility := ((Specimen.workerInfo? env' w).map (·.visibility)).getD .global
+        modifyEnv (Specimen.specimenTotalWorkerExt.addEntry · (t,
+          { sort := if m.enum then .Enumerator else .Checker, rel := m.key.inductiveName,
+            outs := if m.enum then m.key.outputIndices else [], visibility }))
       say m!"{names}: total ({certString ms cert})"
       return
     if (← IO.getEnv "SPECIMEN_TOTAL_DUMP").isSome then
